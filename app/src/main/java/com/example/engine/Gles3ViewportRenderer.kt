@@ -39,7 +39,8 @@ class Gles3ViewportRenderer(
         val textureKey: String,
         val fallbackColor: FloatArray,
         val masked: Boolean,
-        val translucent: Boolean
+        val translucent: Boolean,
+        val unlit: Boolean
     )
 
     @Volatile private var moveX = 0f
@@ -68,6 +69,7 @@ class Gles3ViewportRenderer(
     private var bspMaskedLoc = -1
     private var bspAlphaLoc = -1
     private var bspFogEndLoc = -1
+    private var bspUnlitLoc = -1
 
     private var gridVao = 0
     private var gridVbo = 0
@@ -227,6 +229,7 @@ class Gles3ViewportRenderer(
             bspMaskedLoc = GLES30.glGetUniformLocation(bspProgram, "uMasked")
             bspAlphaLoc = GLES30.glGetUniformLocation(bspProgram, "uAlpha")
             bspFogEndLoc = GLES30.glGetUniformLocation(bspProgram, "uFogEnd")
+            bspUnlitLoc = GLES30.glGetUniformLocation(bspProgram, "uUnlit")
         }
 
         buildBuffers()
@@ -351,7 +354,8 @@ class Gles3ViewportRenderer(
                 textureKey = batch.textureKey,
                 fallbackColor = fallback,
                 masked = batch.masked,
-                translucent = batch.translucent
+                translucent = batch.translucent,
+                unlit = batch.unlit
             )
         }
 
@@ -468,7 +472,7 @@ class Gles3ViewportRenderer(
                 GLES30.glUniform1f(bspFogEndLoc, zFar)
 
                 GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-                for (b in gpuBatches) {
+                fun drawBatch(b: GpuBspBatch) {
                     val tex = gpuTextures[b.textureKey]
                     if (mode == RenderMode.TEXTURED && tex != null) {
                         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex.id)
@@ -492,10 +496,22 @@ class Gles3ViewportRenderer(
                         b.fallbackColor[2]
                     )
                     GLES30.glUniform1f(bspAlphaLoc, if (b.translucent) 0.68f else 1f)
+                    GLES30.glUniform1i(bspUnlitLoc, if (b.unlit) 1 else 0)
 
                     GLES30.glBindVertexArray(b.vao)
                     GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, b.vertexCount)
                 }
+
+                // Pass 1: opaque and alpha-masked geometry
+                for (b in gpuBatches) {
+                    if (!b.translucent) drawBatch(b)
+                }
+                // Pass 2: translucent surfaces with depth writes disabled
+                GLES30.glDepthMask(false)
+                for (b in gpuBatches) {
+                    if (b.translucent) drawBatch(b)
+                }
+                GLES30.glDepthMask(true)
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
             }
         } else if (lineProgram != 0) {
@@ -763,6 +779,7 @@ uniform vec3 uLightDir;
 uniform int uMasked;
 uniform float uAlpha;
 uniform float uFogEnd;
+uniform int uUnlit;
 out vec4 fragColor;
 void main() {
     vec3 albedo = uBaseColor;
@@ -778,7 +795,7 @@ void main() {
     vec3 n = normalize(vNormal);
     vec3 l = normalize(uLightDir);
     float ndotl = abs(dot(n, l));
-    float shade = 0.42 + 0.58 * ndotl;
+    float shade = (uUnlit != 0) ? 1.0 : (0.42 + 0.58 * ndotl);
     vec3 lit = albedo * shade;
     vec3 fogColor = vec3(0.039, 0.059, 0.078);
     float fogFactor = clamp((vDepth - uFogEnd * 0.35) / max(1.0, uFogEnd * 0.65), 0.0, 0.72);

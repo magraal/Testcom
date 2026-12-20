@@ -67,6 +67,7 @@ uniform vec3 uLightDir;
 uniform int uMasked;
 uniform float uAlpha;
 uniform float uFogEnd;
+uniform int uUnlit;
 out vec4 fragColor;
 void main() {
     vec3 albedo = uBaseColor;
@@ -82,7 +83,7 @@ void main() {
     vec3 n = normalize(vNormal);
     vec3 l = normalize(uLightDir);
     float ndotl = abs(dot(n, l));
-    float shade = 0.42 + 0.58 * ndotl;
+    float shade = (uUnlit != 0) ? 1.0 : (0.42 + 0.58 * ndotl);
     vec3 lit = albedo * shade;
     vec3 fogColor = vec3(0.039, 0.059, 0.078);
     float fogFactor = clamp((vDepth - uFogEnd * 0.35) / max(1.0, uFogEnd * 0.65), 0.0, 0.72);
@@ -313,6 +314,7 @@ void Gles3Renderer::on_surface_created() {
         bsp_masked_loc_ = glGetUniformLocation(bsp_program_, "uMasked");
         bsp_alpha_loc_ = glGetUniformLocation(bsp_program_, "uAlpha");
         bsp_fog_end_loc_ = glGetUniformLocation(bsp_program_, "uFogEnd");
+        bsp_unlit_loc_ = glGetUniformLocation(bsp_program_, "uUnlit");
     }
 
     build_scene_buffers();
@@ -460,6 +462,7 @@ void Gles3Renderer::process_pending_scene_locked() {
         gpu.masked = batch.masked;
         gpu.translucent = batch.translucent;
         gpu.two_sided = batch.two_sided;
+        gpu.unlit = batch.unlit;
         gpu.vertex_count = static_cast<GLsizei>(batch.vertices.size());
 
         glGenVertexArrays(1, &gpu.vao);
@@ -669,7 +672,7 @@ void Gles3Renderer::on_draw_frame() {
             glUniform1f(bsp_fog_end_loc_, z_far);
 
             glActiveTexture(GL_TEXTURE0);
-            for (const auto& batch : gpu_batches_) {
+            auto draw_batch = [&](const GpuBspBatch& batch) {
                 const auto tex_it = gpu_textures_.find(batch.texture_key);
                 const bool use_tex = (mode == RenderMode::Textured && tex_it != gpu_textures_.end());
                 if (use_tex) {
@@ -691,10 +694,22 @@ void Gles3Renderer::on_draw_frame() {
                             batch.fallback_color[1],
                             batch.fallback_color[2]);
                 glUniform1f(bsp_alpha_loc_, batch.translucent ? 0.68f : 1.0f);
+                glUniform1i(bsp_unlit_loc_, batch.unlit ? 1 : 0);
 
                 glBindVertexArray(batch.vao);
                 glDrawArrays(GL_TRIANGLES, 0, batch.vertex_count);
+            };
+
+            // Pass 1: opaque and alpha-masked geometry
+            for (const auto& batch : gpu_batches_) {
+                if (!batch.translucent) draw_batch(batch);
             }
+            // Pass 2: translucent surfaces with depth writes disabled
+            glDepthMask(GL_FALSE);
+            for (const auto& batch : gpu_batches_) {
+                if (batch.translucent) draw_batch(batch);
+            }
+            glDepthMask(GL_TRUE);
             glBindTexture(GL_TEXTURE_2D, 0);
         }
     } else if (line_program_ != 0) {

@@ -177,7 +177,7 @@ fun ViewportScreen(
                     Spacer(modifier = Modifier.height(2.dp))
                     if (bspScene != null) {
                         Text(
-                            text = "${bspScene.formatLabel} · ${bspScene.polygonCount} POLYS · ${bspScene.vertexCount} VERTS · ${bspScene.triangleCount} TRIS",
+                            text = "${bspScene.formatLabel} · ${bspScene.nodeCount} NODES · ${bspScene.polygonCount} POLYS · ${bspScene.vertexCount} VERTS · ${bspScene.triangleCount} TRIS",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                             maxLines = 1,

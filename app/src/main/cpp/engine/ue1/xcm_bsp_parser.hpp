@@ -4,6 +4,7 @@
 #include "engine/ue1/ue1_package.hpp"
 #include "engine/vfs/ue1_vfs.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -19,22 +20,35 @@ enum class XcmFormat : int {
     XcmStandaloneBsp = 3,
 };
 
+/// Wire-level serialization profile selected when decoding a UE1 / X-COM: Enforcer UModel export.
+struct XcmModelProfile {
+    const char* name = "UE1 v69 (Standard)";
+    bool trans_array_owner = false; // TTransArray writes UObject* Owner compact-index before Num
+    bool leaf_i16 = false;          // FBspNode::iLeaf[2] serialized as SWORD (i16) instead of INT (i32)
+    bool int32_indices = false;     // Node/Surf/Vert indices serialized as fixed i32 instead of CompactIndex
+    bool has_surf_actor = true;     // FBspSurf includes trailing Actor object ref
+    bool omit_render_bound = false; // FBspNode omits iRenderBound index
+};
+
 struct XcmParseResult {
     bool ok = false;
     XcmFormat format = XcmFormat::Unknown;
+    std::string profile_name;
     std::string error;
     std::string diagnostic_hex;
+    std::string diagnostics;
     BspScene scene{};
     Ue1Package package{}; // populated when format is Ue1PackageBsp or Ue1PolysBrush
     std::vector<std::string> referenced_packages;
 };
 
-/// Dedicated parser for X-COM: Enforcer .xcm map files.
-/// Supports:
-///  1. UE1 v69 package containers (0x9E2A83C1) with UModel BSP trees.
-///  2. UE1 v69 package containers with UPolys brush polygon fallback.
-///  3. Standalone XCM1 binary BSP containers (magic "XCM1" / 0x314D4358).
-///  4. Actionable header diagnostics when an unrecognized binary variant is opened.
+/// Direct binary parser for X-COM: Enforcer .xcm (and .unr) map packages.
+/// Decodes BSP nodes, vertices, polygons, surface flags, and planar UV mappings directly from
+/// custom UE1 v69 serialization layouts without relying on external UModel export:
+///  1. Multi-profile UModel BSP decoder (Standard v69, TTransArray Owner, Leaf16, Int32 Refs, etc.)
+///  2. UPolys brush polygon fallback (with or without TTransArray Owner prefix)
+///  3. Standalone XCM1 binary BSP container ("XCM1" / 0x314D4358)
+///  4. Binary layout diagnostics when an unknown variant is encountered
 class XcmBspParser final {
 public:
     static constexpr std::uint32_t kXcm1Magic = 0x314D4358U; // "XCM1" little-endian
@@ -59,10 +73,32 @@ public:
     [[nodiscard]] static std::string format_name(XcmFormat fmt) noexcept;
 
 private:
+    static bool extract_umodel_multi_profile(
+        std::span<const std::uint8_t> raw_bytes,
+        const Ue1Package& pkg,
+        BspScene& out_scene,
+        std::string& out_profile_name,
+        std::string& out_diagnostics,
+        std::string& out_error,
+        float world_scale
+    );
+
+    static bool try_decode_umodel_profile(
+        std::span<const std::uint8_t> export_slice,
+        const Ue1Package& pkg,
+        const Ue1ExportEntry& exp,
+        const XcmModelProfile& profile,
+        BspScene& out_scene,
+        double& out_score,
+        std::string& out_error,
+        float world_scale
+    );
+
     static bool extract_ue1_polys(
         std::span<const std::uint8_t> raw_bytes,
         const Ue1Package& pkg,
         BspScene& out_scene,
+        std::string& out_profile_name,
         std::string& out_error,
         float world_scale
     );

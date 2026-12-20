@@ -50,6 +50,7 @@ struct BspMaterialBatch {
     bool masked = false;
     bool translucent = false;
     bool two_sided = false;
+    bool unlit = false;
     std::vector<BspVertex> vertices; // triangle list (size % 3 == 0)
 };
 
@@ -63,6 +64,7 @@ struct BspScene {
     std::size_t vertex_count = 0;
     std::size_t triangle_count = 0;
     std::string format_label = "UE1 v69 UModel";
+    std::string parse_diagnostics;
     Vec3f bounds_min{};
     Vec3f bounds_max{};
     Vec3f bounds_center{};

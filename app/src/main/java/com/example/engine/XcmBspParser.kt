@@ -7,18 +7,70 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * Dedicated parser for X-COM: Enforcer .xcm (and .unr) map files.
+ * Direct binary parser for X-COM: Enforcer .xcm (and .unr) map packages.
  * Mirrors app/src/main/cpp/engine/ue1/xcm_bsp_parser.cpp:
- *  1. UE1 v69 package containers (0x9E2A83C1) with UModel BSP trees.
- *  2. UE1 v69 package containers with UPolys brush polygon fallback.
- *  3. Standalone XCM1 binary BSP containers (magic "XCM1" / 0x314D4358).
- *  4. Header hex diagnostics for unrecognized variants.
+ *  1. Multi-profile UE1 v69 UModel BSP decoder (Standard, TTransArray Owner, Leaf16,
+ *     TTrans + Leaf16, Int32 Refs, No RenderBound).
+ *  2. UE1 v69 UPolys brush polygon fallback (with/without TTransArray Owner prefix).
+ *  3. Standalone XCM1 binary BSP container (magic "XCM1" / 0x314D4358).
+ *  4. Post-property hex diagnostics when an unknown UE1 variant is encountered.
  */
 object XcmBspParser {
 
     const val XCM1_MAGIC: UInt = 0x314D4358u // "XCM1" little-endian
     const val XCM_FLAG_UE_Z_UP: UInt = 0x00000001u
     private const val RF_HAS_STACK = 0x02000000u
+    internal const val PF_UNLIT = 0x00400000u
+
+    private data class XcmModelProfile(
+        val name: String,
+        val transArrayOwner: Boolean = false,
+        val leafI16: Boolean = false,
+        val int32Indices: Boolean = false,
+        val hasSurfActor: Boolean = true,
+        val omitRenderBound: Boolean = false
+    )
+
+    private val PROFILES = listOf(
+        XcmModelProfile(name = "UE1 v69 (Standard)"),
+        XcmModelProfile(name = "UE1 v69 (TTrans Owner)", transArrayOwner = true),
+        XcmModelProfile(name = "UE1 v69 (Leaf16)", leafI16 = true),
+        XcmModelProfile(name = "UE1 v69 (TTrans + Leaf16)", transArrayOwner = true, leafI16 = true),
+        XcmModelProfile(name = "UE1 v69 (Int32 Refs)", int32Indices = true),
+        XcmModelProfile(name = "UE1 v69 (No RenderBound)", omitRenderBound = true)
+    )
+
+    private data class RawNode(
+        val iVertPool: Int,
+        val iSurf: Int,
+        val numVertices: Int
+    )
+
+    private data class RawSurf(
+        val textureRef: Int,
+        val polyFlags: UInt,
+        val pBase: Int,
+        val vNormal: Int,
+        val vTextureU: Int,
+        val vTextureV: Int,
+        val panU: Int,
+        val panV: Int
+    )
+
+    private data class ProfileAttempt(
+        val scene: BspScene? = null,
+        val score: Double = -1.0,
+        val error: String = ""
+    )
+
+    private data class MultiProfileResult(
+        val scene: BspScene? = null,
+        val profileName: String = "",
+        val diagnostics: String = "",
+        val error: String = ""
+    ) {
+        val ok: Boolean get() = scene != null
+    }
 
     data class XcmParseResult(
         val format: XcmFormat = XcmFormat.UNKNOWN,
@@ -26,7 +78,9 @@ object XcmBspParser {
         val packageReport: Ue1PackageReport? = null,
         val referencedPackages: List<String> = emptyList(),
         val diagnosticHex: String = "",
-        val error: String = ""
+        val error: String = "",
+        val profileName: String = "",
+        val diagnostics: String = ""
     ) {
         val ok: Boolean get() = scene != null
     }
@@ -60,26 +114,21 @@ object XcmBspParser {
                 )
             }
 
-            // 1. Primary UE1 UModel BSP tree
-            val bspRes = Ue1BspParser.extractBspScene(bytes, pkg, worldScale)
+            // 1. Multi-profile direct UE1 UModel BSP decoder
+            val bspRes = extractUModelMultiProfile(bytes, pkg, worldScale)
             if (bspRes.ok && bspRes.scene != null) {
-                val rawScene = bspRes.scene
-                val vCount = rawScene.batches.sumOf { it.vertexCount }
-                val scene = rawScene.copy(
-                    polygonCount = rawScene.nodeCount,
-                    vertexCount = vCount,
-                    formatLabel = XcmFormat.UE1_PACKAGE_BSP.label
-                )
                 return XcmParseResult(
                     format = XcmFormat.UE1_PACKAGE_BSP,
-                    scene = scene,
+                    scene = bspRes.scene,
                     packageReport = pkg,
-                    referencedPackages = collectReferencedPackages(scene),
-                    diagnosticHex = diagHex
+                    referencedPackages = collectReferencedPackages(bspRes.scene),
+                    diagnosticHex = diagHex,
+                    profileName = bspRes.profileName,
+                    diagnostics = bspRes.diagnostics
                 )
             }
 
-            // 2. Fallback: UPolys brush polygon export
+            // 2. Fallback: UPolys brush polygon export (tries with & without TTransArray Owner)
             val polysRes = extractUe1Polys(bytes, pkg, worldScale)
             if (polysRes.ok && polysRes.scene != null) {
                 return XcmParseResult(
@@ -87,7 +136,8 @@ object XcmBspParser {
                     scene = polysRes.scene,
                     packageReport = pkg,
                     referencedPackages = collectReferencedPackages(polysRes.scene),
-                    diagnosticHex = diagHex
+                    diagnosticHex = diagHex,
+                    profileName = polysRes.scene.formatLabel
                 )
             }
 
@@ -95,6 +145,7 @@ object XcmBspParser {
                 format = fmt,
                 packageReport = pkg,
                 diagnosticHex = diagHex,
+                diagnostics = bspRes.diagnostics,
                 error = "${bspRes.error} | Polys fallback: ${polysRes.error}"
             )
         }
@@ -106,7 +157,8 @@ object XcmBspParser {
                     format = XcmFormat.XCM_STANDALONE_BSP,
                     scene = standalone.scene,
                     referencedPackages = collectReferencedPackages(standalone.scene),
-                    diagnosticHex = diagHex
+                    diagnosticHex = diagHex,
+                    profileName = XcmFormat.XCM_STANDALONE_BSP.label
                 )
             } else {
                 XcmParseResult(
@@ -183,20 +235,221 @@ object XcmBspParser {
         return allTextures
     }
 
-    private fun extractUe1Polys(
+    private fun findCandidateModelExports(pkg: Ue1PackageReport): List<Ue1ExportEntry> =
+        pkg.exports
+            .filter { exp ->
+                exp.serialSize > 0 && exp.serialOffset >= 0 && run {
+                    val cls = exp.classLabel.lowercase(Locale.ROOT)
+                    val name = exp.objectName.lowercase(Locale.ROOT)
+                    cls == "model" || name == "mylevel" || name == "levelmodel"
+                }
+            }
+            .sortedWith(
+                compareByDescending<Ue1ExportEntry> { it.objectName.equals("MyLevel", ignoreCase = true) }
+                    .thenByDescending { it.serialSize }
+            )
+
+    private fun extractUModelMultiProfile(
         rawBytes: ByteArray,
         pkg: Ue1PackageReport,
         worldScale: Float
-    ): Ue1BspParser.BspParseResult {
-        val polyExports = pkg.exports.filter {
-            it.classLabel == "Polys" && it.serialSize > 0 && it.serialOffset >= 0
+    ): MultiProfileResult {
+        val candidates = findCandidateModelExports(pkg)
+        if (candidates.isEmpty()) {
+            return MultiProfileResult(error = "No UModel BSP export found in .xcm package.")
         }
-        if (polyExports.isEmpty()) {
-            return Ue1BspParser.BspParseResult(
-                error = "No UModel or UPolys geometry exports found in UE1 .xcm package."
+
+        var bestScene: BspScene? = null
+        var bestProfile = ""
+        var bestScore = -1.0
+        val diag = StringBuilder()
+
+        for (exp in candidates) {
+            val start = exp.serialOffset
+            val end = start + exp.serialSize
+            if (start < 0 || start >= rawBytes.size || end > rawBytes.size) {
+                diag.append("export '${exp.objectName}' out of bounds; ")
+                continue
+            }
+            val slice = rawBytes.copyOfRange(start, end)
+
+            for (profile in PROFILES) {
+                val attempt = tryDecodeUModelProfile(slice, pkg, exp, profile, worldScale)
+                if (attempt.scene != null && attempt.score > bestScore) {
+                    bestScore = attempt.score
+                    bestScene = attempt.scene
+                    bestProfile = profile.name
+                } else if (attempt.scene == null) {
+                    diag.append("[${profile.name}: ${attempt.error}] ")
+                }
+            }
+
+            if (bestScene != null && bestScore > 0.0) {
+                return MultiProfileResult(
+                    scene = bestScene,
+                    profileName = bestProfile,
+                    diagnostics = bestScene.parseDiagnostics
+                )
+            }
+
+            // Append raw post-property hex diagnostic for reverse engineering custom UE1 builds
+            val probe = Ue1PackageParser.LittleEndianReader(slice)
+            skipHasStack(probe, exp.objectFlags)
+            val propsOk = Ue1BspParser.parseTaggedProperties(probe, pkg) != null
+            val afterProps = (slice.size - probe.remaining).coerceIn(0, slice.size)
+            val tailHex = hexPreview(slice.copyOfRange(afterProps, slice.size), 32)
+            diag.append(
+                "Export='${exp.objectName}' class='${exp.classLabel}' " +
+                    "off=${exp.serialOffset} sz=${exp.serialSize} " +
+                    "propsOk=$propsOk hex@$afterProps=$tailHex; "
             )
         }
 
+        val diagText = diag.toString()
+        return MultiProfileResult(
+            diagnostics = diagText,
+            error = "All UModel binary profiles failed on .xcm export. $diagText"
+        )
+    }
+
+    private fun tryDecodeUModelProfile(
+        exportSlice: ByteArray,
+        pkg: Ue1PackageReport,
+        exp: Ue1ExportEntry,
+        profile: XcmModelProfile,
+        worldScale: Float
+    ): ProfileAttempt {
+        val reader = Ue1PackageParser.LittleEndianReader(exportSlice)
+        if (!skipHasStack(reader, exp.objectFlags)) {
+            return ProfileAttempt(error = "truncated RF_HasStack")
+        }
+
+        if (Ue1BspParser.parseTaggedProperties(reader, pkg) == null) {
+            return ProfileAttempt(error = "tagged properties failed")
+        }
+
+        // UPrimitive bounding box (25 B) + bounding sphere (16 B)
+        if (reader.remaining < 41) {
+            return ProfileAttempt(error = "truncated UPrimitive bounds")
+        }
+        val boxMin = readVec3(reader)
+        val boxMax = readVec3(reader)
+        reader.readU8() // boxIsValid
+        reader.readF32(); reader.readF32(); reader.readF32()
+        val sphR = reader.readF32()
+        if (!isFiniteVec3(boxMin) || !isFiniteVec3(boxMax) || !sphR.isFinite()) {
+            return ProfileAttempt(error = "non-finite UPrimitive bounds")
+        }
+
+        // Vectors (FVector[])
+        val vecCount = readArrayCount(reader, profile.transArrayOwner, 250_000)
+            ?: return ProfileAttempt(error = "invalid Vectors count")
+        if (vecCount.toLong() * 12L > reader.remaining.toLong()) {
+            return ProfileAttempt(error = "truncated Vectors")
+        }
+        val vectors = Array(vecCount) {
+            val v = readVec3(reader)
+            if (!isFiniteVec3(v)) return ProfileAttempt(error = "non-finite Vectors")
+            v
+        }
+
+        // Points (FVector[])
+        val ptCount = readArrayCount(reader, profile.transArrayOwner, 250_000)
+            ?: return ProfileAttempt(error = "invalid Points count")
+        if (ptCount.toLong() * 12L > reader.remaining.toLong()) {
+            return ProfileAttempt(error = "truncated Points")
+        }
+        val points = Array(ptCount) {
+            val p = readVec3(reader)
+            if (!isFiniteVec3(p)) return ProfileAttempt(error = "non-finite Points")
+            p
+        }
+
+        // Nodes (FBspNode[])
+        val nodeCount = readArrayCount(reader, profile.transArrayOwner, 250_000)
+            ?: return ProfileAttempt(error = "invalid Nodes count")
+        val nodes = ArrayList<RawNode>(min(nodeCount, 65_536))
+        for (i in 0 until nodeCount) {
+            if (reader.remaining < 25) return ProfileAttempt(error = "truncated FBspNode")
+            reader.readF32(); reader.readF32(); reader.readF32(); reader.readF32() // Plane
+            reader.readU32(); reader.readU32() // ZoneMask
+            reader.readU8() // NodeFlags
+            val iVertPool = readIndex(reader, profile.int32Indices)
+                ?: return ProfileAttempt(error = "truncated FBspNode")
+            val iSurf = readIndex(reader, profile.int32Indices)
+                ?: return ProfileAttempt(error = "truncated FBspNode")
+            readIndex(reader, profile.int32Indices) ?: return ProfileAttempt(error = "truncated FBspNode") // iBack
+            readIndex(reader, profile.int32Indices) ?: return ProfileAttempt(error = "truncated FBspNode") // iFront
+            readIndex(reader, profile.int32Indices) ?: return ProfileAttempt(error = "truncated FBspNode") // iPlane
+            readIndex(reader, profile.int32Indices) ?: return ProfileAttempt(error = "truncated FBspNode") // iCollisionBound
+            if (!profile.omitRenderBound) {
+                readIndex(reader, profile.int32Indices)
+                    ?: return ProfileAttempt(error = "truncated FBspNode render bound")
+            }
+            if (reader.remaining < 3) return ProfileAttempt(error = "truncated FBspNode zone/verts")
+            reader.readU8() // iZone[0]
+            reader.readU8() // iZone[1]
+            val numVerts = reader.readU8()
+            if (profile.leafI16) {
+                if (reader.remaining < 4) return ProfileAttempt(error = "truncated FBspNode iLeaf16")
+                reader.readI16(); reader.readI16()
+            } else {
+                if (reader.remaining < 8) return ProfileAttempt(error = "truncated FBspNode iLeaf32")
+                reader.readI32(); reader.readI32()
+            }
+            nodes += RawNode(iVertPool = iVertPool, iSurf = iSurf, numVertices = numVerts)
+        }
+
+        // Surfs (FBspSurf[])
+        val surfCount = readArrayCount(reader, profile.transArrayOwner, 150_000)
+            ?: return ProfileAttempt(error = "invalid Surfs count")
+        val surfs = ArrayList<RawSurf>(min(surfCount, 65_536))
+        for (i in 0 until surfCount) {
+            val texRef = readIndex(reader, profile.int32Indices)
+                ?: return ProfileAttempt(error = "truncated FBspSurf")
+            if (reader.remaining < 4) return ProfileAttempt(error = "truncated FBspSurf")
+            val polyFlags = reader.readU32()
+            val pBase = readIndex(reader, profile.int32Indices)
+                ?: return ProfileAttempt(error = "truncated FBspSurf")
+            val vNormal = readIndex(reader, profile.int32Indices)
+                ?: return ProfileAttempt(error = "truncated FBspSurf")
+            val vTextureU = readIndex(reader, profile.int32Indices)
+                ?: return ProfileAttempt(error = "truncated FBspSurf")
+            val vTextureV = readIndex(reader, profile.int32Indices)
+                ?: return ProfileAttempt(error = "truncated FBspSurf")
+            readIndex(reader, profile.int32Indices) ?: return ProfileAttempt(error = "truncated FBspSurf") // iLightMap
+            readIndex(reader, profile.int32Indices) ?: return ProfileAttempt(error = "truncated FBspSurf") // iBrushPoly
+            if (reader.remaining < 4) return ProfileAttempt(error = "truncated FBspSurf")
+            val panU = reader.readI16().toInt()
+            val panV = reader.readI16().toInt()
+            if (profile.hasSurfActor) {
+                readIndex(reader, profile.int32Indices)
+                    ?: return ProfileAttempt(error = "truncated FBspSurf Actor")
+            }
+            surfs += RawSurf(
+                textureRef = texRef,
+                polyFlags = polyFlags,
+                pBase = pBase,
+                vNormal = vNormal,
+                vTextureU = vTextureU,
+                vTextureV = vTextureV,
+                panU = panU,
+                panV = panV
+            )
+        }
+
+        // Verts (FVert[])
+        val vertCount = readArrayCount(reader, profile.transArrayOwner, 600_000)
+            ?: return ProfileAttempt(error = "invalid Verts count")
+        val vertPoints = IntArray(vertCount)
+        for (i in 0 until vertCount) {
+            val vp = readIndex(reader, profile.int32Indices)
+                ?: return ProfileAttempt(error = "truncated FVert")
+            readIndex(reader, profile.int32Indices) ?: return ProfileAttempt(error = "truncated FVert") // iSide
+            vertPoints[i] = vp
+        }
+
+        // Structural validation & triangle emission
         val batches = LinkedHashMap<String, MutableBatch>()
         var minX = Float.MAX_VALUE
         var minY = Float.MAX_VALUE
@@ -204,128 +457,278 @@ object XcmBspParser {
         var maxX = -Float.MAX_VALUE
         var maxY = -Float.MAX_VALUE
         var maxZ = -Float.MAX_VALUE
-        var totalPolys = 0
+
+        var validNodes = 0
+        var checkedNodes = 0
+        var visiblePolys = 0
         var totalTriangles = 0
-        var totalVertices = 0
+        var emittedVerts = 0
 
-        for (exp in polyExports) {
-            val start = exp.serialOffset
-            val end = start + exp.serialSize
-            if (start < 0 || start >= rawBytes.size || end > rawBytes.size) continue
+        for (node in nodes) {
+            if (node.numVertices < 3) continue
+            checkedNodes++
 
-            val reader = Ue1PackageParser.LittleEndianReader(rawBytes.copyOfRange(start, end))
-            if ((exp.objectFlags and RF_HAS_STACK) != 0u) {
-                val node = reader.readCompactIndex() ?: continue
-                reader.readCompactIndex() ?: continue
-                if (reader.remaining < 12) continue
-                reader.readU32(); reader.readU32(); reader.readI32()
-                if (node != 0) reader.readCompactIndex() ?: continue
+            if (node.iSurf !in surfs.indices) continue
+            if (node.iVertPool < 0 || node.numVertices > 128) continue
+            val vEnd = node.iVertPool.toLong() + node.numVertices.toLong()
+            if (vEnd < node.iVertPool.toLong() || vEnd > vertPoints.size.toLong()) continue
+
+            val surf = surfs[node.iSurf]
+            if ((surf.polyFlags and Ue1BspParser.PF_INVISIBLE) != 0u) {
+                validNodes++
+                continue
             }
 
-            Ue1BspParser.parseTaggedProperties(reader, pkg) ?: continue
-            if (reader.remaining < 8) continue
-            val numPolys = reader.readI32()
-            reader.readI32() // maxPolys
-            if (numPolys <= 0 || numPolys > 200_000) continue
+            val base = points.getOrNull(surf.pBase) ?: Vec3f()
+            val rawN = vectors.getOrNull(surf.vNormal) ?: Vec3f(0f, 0f, 1f)
+            val texU = vectors.getOrNull(surf.vTextureU) ?: Vec3f(1f, 0f, 0f)
+            val texV = vectors.getOrNull(surf.vTextureV) ?: Vec3f(0f, 1f, 0f)
+            val glN = normalize3(ueToGl(rawN, 1f))
 
-            for (p in 0 until numPolys) {
-                val numVerts = reader.readCompactIndex() ?: break
-                if (numVerts < 0 || numVerts > 64 || reader.remaining < (4 + numVerts) * 12) break
-
-                val base = readVec3(reader)
-                val normal = readVec3(reader)
-                val texU = readVec3(reader)
-                val texV = readVec3(reader)
-                val ueVerts = Array(numVerts) { readVec3(reader) }
-
-                if (reader.remaining < 4) break
-                val polyFlags = reader.readU32()
-                reader.readCompactIndex() ?: break // Actor
-                val texRef = reader.readCompactIndex() ?: break
-                reader.readCompactIndex() ?: break // ItemName
-                reader.readCompactIndex() ?: break // iLink
-                reader.readCompactIndex() ?: break // iBrushPoly
-                if (reader.remaining < 4) break
-                val panU = reader.readI16().toInt()
-                val panV = reader.readI16().toInt()
-
-                if (numVerts < 3 || (polyFlags and Ue1BspParser.PF_INVISIBLE) != 0u) continue
-
-                val key = resolveUe1TextureKey(pkg, texRef).ifEmpty { "__untextured__" }
-                val batch = batches.getOrPut(key) {
-                    MutableBatch(
-                        textureKey = key,
-                        textureRef = texRef,
-                        polyFlags = polyFlags,
-                        masked = (polyFlags and Ue1BspParser.PF_MASKED) != 0u,
-                        translucent = (polyFlags and Ue1BspParser.PF_TRANSLUCENT) != 0u,
-                        twoSided = (polyFlags and Ue1BspParser.PF_TWO_SIDED) != 0u
-                    )
+            val poly = FloatArray(node.numVertices * 8)
+            var polyOk = true
+            for (k in 0 until node.numVertices) {
+                val ptIdx = vertPoints[node.iVertPool + k]
+                val pUe = points.getOrNull(ptIdx)
+                if (pUe == null) {
+                    polyOk = false
+                    break
                 }
-
-                val glN = normalize3(ueToGl(normal, 1f))
-                val poly = FloatArray(numVerts * 8)
-                for (k in 0 until numVerts) {
-                    val pUe = ueVerts[k]
-                    val pGl = ueToGl(pUe, worldScale)
-                    val dx = pUe.x - base.x
-                    val dy = pUe.y - base.y
-                    val dz = pUe.z - base.z
-                    val u = (dx * texU.x + dy * texU.y + dz * texU.z + panU) / 256f
-                    val v = (dx * texV.x + dy * texV.y + dz * texV.z + panV) / 256f
-                    minX = min(minX, pGl.x); minY = min(minY, pGl.y); minZ = min(minZ, pGl.z)
-                    maxX = max(maxX, pGl.x); maxY = max(maxY, pGl.y); maxZ = max(maxZ, pGl.z)
-                    val o = k * 8
-                    poly[o] = pGl.x; poly[o + 1] = pGl.y; poly[o + 2] = pGl.z
-                    poly[o + 3] = glN.x; poly[o + 4] = glN.y; poly[o + 5] = glN.z
-                    poly[o + 6] = u; poly[o + 7] = v
+                val pGl = ueToGl(pUe, worldScale)
+                val dx = pUe.x - base.x
+                val dy = pUe.y - base.y
+                val dz = pUe.z - base.z
+                val u = (dx * texU.x + dy * texU.y + dz * texU.z + surf.panU) / 256f
+                val v = (dx * texV.x + dy * texV.y + dz * texV.z + surf.panV) / 256f
+                if (!isFiniteVec3(pGl) || !u.isFinite() || !v.isFinite()) {
+                    polyOk = false
+                    break
                 }
-
-                for (k in 1 until numVerts - 1) {
-                    val i0 = 0
-                    val i1 = k * 8
-                    val i2 = (k + 1) * 8
-                    batch.addVertex(poly, i0)
-                    batch.addVertex(poly, i1)
-                    batch.addVertex(poly, i2)
-                    totalTriangles++
-                    totalVertices += 3
-                }
-                totalPolys++
+                minX = min(minX, pGl.x); minY = min(minY, pGl.y); minZ = min(minZ, pGl.z)
+                maxX = max(maxX, pGl.x); maxY = max(maxY, pGl.y); maxZ = max(maxZ, pGl.z)
+                val o = k * 8
+                poly[o] = pGl.x; poly[o + 1] = pGl.y; poly[o + 2] = pGl.z
+                poly[o + 3] = glN.x; poly[o + 4] = glN.y; poly[o + 5] = glN.z
+                poly[o + 6] = u; poly[o + 7] = v
             }
+            if (!polyOk) continue
+
+            validNodes++
+            val resolved = resolveUe1TextureKey(pkg, surf.textureRef)
+            val batchKey = resolved.ifEmpty { "__untextured__" }
+            val batch = batches.getOrPut(batchKey) {
+                MutableBatch(
+                    textureKey = batchKey,
+                    textureRef = surf.textureRef,
+                    polyFlags = surf.polyFlags,
+                    masked = (surf.polyFlags and Ue1BspParser.PF_MASKED) != 0u,
+                    translucent = (surf.polyFlags and Ue1BspParser.PF_TRANSLUCENT) != 0u,
+                    twoSided = (surf.polyFlags and Ue1BspParser.PF_TWO_SIDED) != 0u,
+                    unlit = (surf.polyFlags and PF_UNLIT) != 0u
+                )
+            }
+
+            for (k in 1 until node.numVertices - 1) {
+                batch.addVertex(poly, 0)
+                batch.addVertex(poly, k * 8)
+                batch.addVertex(poly, (k + 1) * 8)
+                totalTriangles++
+                emittedVerts += 3
+            }
+            visiblePolys++
         }
 
-        if (totalTriangles == 0) {
-            return Ue1BspParser.BspParseResult(
-                error = "UPolys exports were found, but produced 0 visible triangles."
-            )
+        if (totalTriangles == 0 || checkedNodes == 0) {
+            return ProfileAttempt(error = "0 valid visible triangles")
+        }
+
+        val validRatio = validNodes.toDouble() / checkedNodes.toDouble()
+        if (validRatio < 0.5) {
+            return ProfileAttempt(error = "low structural index validity ratio")
         }
 
         val center = Vec3f((minX + maxX) * 0.5f, (minY + maxY) * 0.5f, (minZ + maxZ) * 0.5f)
-        val radius = max(1f, sqrt(
+        val rawRadius = sqrt(
             (maxX - minX) * (maxX - minX) +
                 (maxY - minY) * (maxY - minY) +
                 (maxZ - minZ) * (maxZ - minZ)
-        ) * 0.5f)
+        ) * 0.5f
+        val radius = if (rawRadius.isFinite()) max(1f, rawRadius) else 10f
+
+        val consumedBytes = (exportSlice.size - reader.remaining).coerceAtLeast(0)
+        val consumedRatio = if (exportSlice.isEmpty()) 0.0 else consumedBytes.toDouble() / exportSlice.size.toDouble()
+        val score = validRatio * 100.0 + min(consumedRatio, 1.0) * 20.0 + min(totalTriangles * 0.001, 10.0)
+        val diag = "${profile.name} | nodes=${nodes.size} surfs=${surfs.size} verts=${vertPoints.size} " +
+            "pts=${points.size} vecs=${vectors.size} valid=${(validRatio * 100.0).toInt()}% " +
+            "consumed=${(consumedRatio * 100.0).toInt()}%"
+
+        val scene = BspScene(
+            mapLabel = pkg.fileLabel,
+            vectorCount = vectors.size,
+            pointCount = points.size,
+            nodeCount = nodes.size,
+            surfCount = surfs.size,
+            triangleCount = totalTriangles,
+            boundsMin = Vec3f(minX, minY, minZ),
+            boundsMax = Vec3f(maxX, maxY, maxZ),
+            boundsCenter = center,
+            boundsRadius = radius,
+            batches = batches.values.map { it.freeze() },
+            polygonCount = visiblePolys,
+            vertexCount = emittedVerts,
+            formatLabel = profile.name,
+            parseDiagnostics = diag
+        )
+        return ProfileAttempt(scene = scene, score = score)
+    }
+
+    private fun extractUe1Polys(
+        rawBytes: ByteArray,
+        pkg: Ue1PackageReport,
+        worldScale: Float
+    ): Ue1BspParser.BspParseResult {
+        val polyExports = pkg.exports.filter {
+            it.classLabel.equals("Polys", ignoreCase = true) && it.serialSize > 0 && it.serialOffset >= 0
+        }
+        if (polyExports.isEmpty()) {
+            return Ue1BspParser.BspParseResult(
+                error = "No UModel or UPolys geometry exports found in UE1 .xcm package."
+            )
+        }
+
+        for (transOwner in listOf(false, true)) {
+            val batches = LinkedHashMap<String, MutableBatch>()
+            var minX = Float.MAX_VALUE
+            var minY = Float.MAX_VALUE
+            var minZ = Float.MAX_VALUE
+            var maxX = -Float.MAX_VALUE
+            var maxY = -Float.MAX_VALUE
+            var maxZ = -Float.MAX_VALUE
+            var totalPolys = 0
+            var totalTriangles = 0
+            var totalVertices = 0
+
+            for (exp in polyExports) {
+                val start = exp.serialOffset
+                val end = start + exp.serialSize
+                if (start < 0 || start >= rawBytes.size || end > rawBytes.size) continue
+
+                val reader = Ue1PackageParser.LittleEndianReader(rawBytes.copyOfRange(start, end))
+                if (!skipHasStack(reader, exp.objectFlags)) continue
+
+                Ue1BspParser.parseTaggedProperties(reader, pkg) ?: continue
+                if (transOwner) {
+                    reader.readCompactIndex() ?: continue
+                }
+                if (reader.remaining < 8) continue
+                val numPolys = reader.readI32()
+                reader.readI32() // maxPolys
+                if (numPolys <= 0 || numPolys > 200_000) continue
+
+                for (p in 0 until numPolys) {
+                    val numVerts = reader.readCompactIndex() ?: break
+                    if (numVerts < 0 || numVerts > 64 || reader.remaining < (4 + numVerts) * 12) break
+
+                    val base = readVec3(reader)
+                    val normal = readVec3(reader)
+                    val texU = readVec3(reader)
+                    val texV = readVec3(reader)
+                    var okVerts = true
+                    val ueVerts = Array(numVerts) {
+                        val v = readVec3(reader)
+                        if (!isFiniteVec3(v)) okVerts = false
+                        v
+                    }
+                    if (!okVerts) break
+
+                    if (reader.remaining < 4) break
+                    val polyFlags = reader.readU32()
+                    reader.readCompactIndex() ?: break // Actor
+                    val texRef = reader.readCompactIndex() ?: break
+                    reader.readCompactIndex() ?: break // ItemName
+                    reader.readCompactIndex() ?: break // iLink
+                    reader.readCompactIndex() ?: break // iBrushPoly
+                    if (reader.remaining < 4) break
+                    val panU = reader.readI16().toInt()
+                    val panV = reader.readI16().toInt()
+
+                    if (numVerts < 3 || (polyFlags and Ue1BspParser.PF_INVISIBLE) != 0u) continue
+
+                    val key = resolveUe1TextureKey(pkg, texRef).ifEmpty { "__untextured__" }
+                    val batch = batches.getOrPut(key) {
+                        MutableBatch(
+                            textureKey = key,
+                            textureRef = texRef,
+                            polyFlags = polyFlags,
+                            masked = (polyFlags and Ue1BspParser.PF_MASKED) != 0u,
+                            translucent = (polyFlags and Ue1BspParser.PF_TRANSLUCENT) != 0u,
+                            twoSided = (polyFlags and Ue1BspParser.PF_TWO_SIDED) != 0u,
+                            unlit = (polyFlags and PF_UNLIT) != 0u
+                        )
+                    }
+
+                    val glN = normalize3(ueToGl(normal, 1f))
+                    val poly = FloatArray(numVerts * 8)
+                    for (k in 0 until numVerts) {
+                        val pUe = ueVerts[k]
+                        val pGl = ueToGl(pUe, worldScale)
+                        val dx = pUe.x - base.x
+                        val dy = pUe.y - base.y
+                        val dz = pUe.z - base.z
+                        val u = (dx * texU.x + dy * texU.y + dz * texU.z + panU) / 256f
+                        val v = (dx * texV.x + dy * texV.y + dz * texV.z + panV) / 256f
+                        minX = min(minX, pGl.x); minY = min(minY, pGl.y); minZ = min(minZ, pGl.z)
+                        maxX = max(maxX, pGl.x); maxY = max(maxY, pGl.y); maxZ = max(maxZ, pGl.z)
+                        val o = k * 8
+                        poly[o] = pGl.x; poly[o + 1] = pGl.y; poly[o + 2] = pGl.z
+                        poly[o + 3] = glN.x; poly[o + 4] = glN.y; poly[o + 5] = glN.z
+                        poly[o + 6] = u; poly[o + 7] = v
+                    }
+
+                    for (k in 1 until numVerts - 1) {
+                        batch.addVertex(poly, 0)
+                        batch.addVertex(poly, k * 8)
+                        batch.addVertex(poly, (k + 1) * 8)
+                        totalTriangles++
+                        totalVertices += 3
+                    }
+                    totalPolys++
+                }
+            }
+
+            if (totalTriangles > 0) {
+                val center = Vec3f((minX + maxX) * 0.5f, (minY + maxY) * 0.5f, (minZ + maxZ) * 0.5f)
+                val radius = max(1f, sqrt(
+                    (maxX - minX) * (maxX - minX) +
+                        (maxY - minY) * (maxY - minY) +
+                        (maxZ - minZ) * (maxZ - minZ)
+                ) * 0.5f)
+                val label = if (transOwner) "UE1 Polys Brush (TTrans)" else XcmFormat.UE1_POLYS_BRUSH.label
+
+                return Ue1BspParser.BspParseResult(
+                    scene = BspScene(
+                        mapLabel = pkg.fileLabel,
+                        vectorCount = 0,
+                        pointCount = totalVertices,
+                        nodeCount = totalPolys,
+                        surfCount = batches.size,
+                        triangleCount = totalTriangles,
+                        boundsMin = Vec3f(minX, minY, minZ),
+                        boundsMax = Vec3f(maxX, maxY, maxZ),
+                        boundsCenter = center,
+                        boundsRadius = radius,
+                        batches = batches.values.map { it.freeze() },
+                        referencedPackages = emptyList(),
+                        polygonCount = totalPolys,
+                        vertexCount = totalVertices,
+                        formatLabel = label
+                    )
+                )
+            }
+        }
 
         return Ue1BspParser.BspParseResult(
-            scene = BspScene(
-                mapLabel = pkg.fileLabel,
-                vectorCount = 0,
-                pointCount = totalVertices,
-                nodeCount = totalPolys,
-                surfCount = batches.size,
-                triangleCount = totalTriangles,
-                boundsMin = Vec3f(minX, minY, minZ),
-                boundsMax = Vec3f(maxX, maxY, maxZ),
-                boundsCenter = center,
-                boundsRadius = radius,
-                batches = batches.values.map { it.freeze() },
-                referencedPackages = emptyList(),
-                polygonCount = totalPolys,
-                vertexCount = totalVertices,
-                formatLabel = XcmFormat.UE1_POLYS_BRUSH.label
-            )
+            error = "UPolys exports were found, but produced 0 visible triangles."
         )
     }
 
@@ -420,7 +823,8 @@ object XcmBspParser {
                     polyFlags = combinedFlags,
                     masked = (combinedFlags and Ue1BspParser.PF_MASKED) != 0u,
                     translucent = (combinedFlags and Ue1BspParser.PF_TRANSLUCENT) != 0u,
-                    twoSided = (combinedFlags and Ue1BspParser.PF_TWO_SIDED) != 0u
+                    twoSided = (combinedFlags and Ue1BspParser.PF_TWO_SIDED) != 0u,
+                    unlit = (combinedFlags and PF_UNLIT) != 0u
                 )
             }
 
@@ -485,6 +889,38 @@ object XcmBspParser {
         )
     }
 
+    private fun skipHasStack(reader: Ue1PackageParser.LittleEndianReader, objFlags: UInt): Boolean {
+        if ((objFlags and RF_HAS_STACK) == 0u) return true
+        val node = reader.readCompactIndex() ?: return false
+        reader.readCompactIndex() ?: return false
+        if (reader.remaining < 12) return false
+        reader.readU32(); reader.readU32(); reader.readI32()
+        if (node != 0) reader.readCompactIndex() ?: return false
+        return true
+    }
+
+    private fun readArrayCount(
+        reader: Ue1PackageParser.LittleEndianReader,
+        transOwner: Boolean,
+        maxCount: Int
+    ): Int? {
+        if (transOwner) {
+            reader.readCompactIndex() ?: return null
+        }
+        val count = reader.readCompactIndex() ?: return null
+        return if (count in 0..maxCount) count else null
+    }
+
+    private fun readIndex(reader: Ue1PackageParser.LittleEndianReader, int32Mode: Boolean): Int? =
+        if (int32Mode) {
+            if (reader.remaining < 4) null else reader.readI32()
+        } else {
+            reader.readCompactIndex()
+        }
+
+    private fun isFiniteVec3(v: Vec3f): Boolean =
+        v.x.isFinite() && v.y.isFinite() && v.z.isFinite()
+
     private fun resolveUe1TextureKey(pkg: Ue1PackageReport, texRef: Int): String {
         if (texRef == 0) return ""
         if (texRef > 0) {
@@ -546,7 +982,7 @@ object XcmBspParser {
 
     private fun normalize3(v: Vec3f): Vec3f {
         val len = sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
-        return if (len < 1e-6f) Vec3f(0f, 1f, 0f) else Vec3f(v.x / len, v.y / len, v.z / len)
+        return if (len < 1e-6f || !len.isFinite()) Vec3f(0f, 1f, 0f) else Vec3f(v.x / len, v.y / len, v.z / len)
     }
 
     private fun hexPreview(bytes: ByteArray, maxBytes: Int): String =
@@ -559,6 +995,7 @@ object XcmBspParser {
         val masked: Boolean,
         val translucent: Boolean,
         val twoSided: Boolean,
+        val unlit: Boolean,
         var data: FloatArray = FloatArray(192),
         var size: Int = 0
     ) {
@@ -591,7 +1028,8 @@ object XcmBspParser {
             masked = masked,
             translucent = translucent,
             twoSided = twoSided,
-            interleavedVertices = data.copyOf(size)
+            interleavedVertices = data.copyOf(size),
+            unlit = unlit
         )
     }
 }

@@ -85,6 +85,7 @@ private:
         bool masked = false;
         bool translucent = false;
         bool two_sided = false;
+        bool unlit = false;
     };
 
     static GLuint compile_shader(GLenum type, const char* source);
@@ -115,6 +116,7 @@ private:
     GLint bsp_masked_loc_ = -1;
     GLint bsp_alpha_loc_ = -1;
     GLint bsp_fog_end_loc_ = -1;
+    GLint bsp_unlit_loc_ = -1;
 
     GLuint vao_grid_ = 0;
     GLuint vbo_grid_ = 0;

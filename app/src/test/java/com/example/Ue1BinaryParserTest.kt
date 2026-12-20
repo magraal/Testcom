@@ -555,6 +555,215 @@ class Ue1BinaryParserTest {
         assertTrue(res.error.contains("42 41 44 21"))
     }
 
+    private fun buildSyntheticUModelXcm(
+        transArrayOwner: Boolean = false,
+        leafI16: Boolean = false,
+        int32Indices: Boolean = false,
+        corruptPayload: Boolean = false
+    ): ByteArray {
+        val names = listOf("None", "Core", "Class", "Package", "Engine", "Texture", "Model", "Urban", "Glass01", "MyLevel", "Floor01")
+        val nameTable = ByteArrayBuilder().apply {
+            for (n in names) {
+                writeFStringV69(n)
+                writeU32(0x00070010u)
+            }
+        }.toByteArray()
+
+        val importTable = ByteArrayBuilder().apply {
+            // Import 0 (ref -1): Package "Urban"
+            writeCompactIndex(1); writeCompactIndex(3); writeI32(0); writeCompactIndex(7)
+            // Import 1 (ref -2): Texture "Glass01" inside Urban
+            writeCompactIndex(4); writeCompactIndex(5); writeI32(-1); writeCompactIndex(8)
+            // Import 2 (ref -3): Texture "Floor01" inside Urban
+            writeCompactIndex(4); writeCompactIndex(5); writeI32(-1); writeCompactIndex(10)
+            // Import 3 (ref -4): Class "Model"
+            writeCompactIndex(1); writeCompactIndex(2); writeI32(0); writeCompactIndex(6)
+        }.toByteArray()
+
+        fun ByteArrayBuilder.writeArrCount(count: Int) {
+            if (transArrayOwner) writeCompactIndex(1) // Owner ref
+            writeCompactIndex(count)
+        }
+        fun ByteArrayBuilder.writeIdx(v: Int) {
+            if (int32Indices) writeI32(v) else writeCompactIndex(v)
+        }
+
+        val modelPayload = if (corruptPayload) {
+            ByteArrayBuilder().apply {
+                writeCompactIndex(0) // "None" tagged properties terminator
+                repeat(40) { writeU8(0xA0 + (it and 0x0F)) }
+            }.toByteArray()
+        } else {
+            ByteArrayBuilder().apply {
+                writeCompactIndex(0) // "None" tagged properties terminator
+
+                // UPrimitive BoundingBox (25 B) + BoundingSphere (16 B)
+                writeF32(0f); writeF32(0f); writeF32(0f)
+                writeF32(128f); writeF32(128f); writeF32(128f)
+                writeU8(1)
+                writeF32(64f); writeF32(64f); writeF32(64f); writeF32(128f)
+
+                // Vectors: normal (0,0,1), texU (1,0,0), texV (0,1,0)
+                writeArrCount(3)
+                writeF32(0f); writeF32(0f); writeF32(1f)
+                writeF32(1f); writeF32(0f); writeF32(0f)
+                writeF32(0f); writeF32(1f); writeF32(0f)
+
+                // Points: quad 0 (floor at Z=64), quad 1 (wall at Z=128)
+                writeArrCount(4)
+                writeF32(0f); writeF32(0f); writeF32(64f)
+                writeF32(128f); writeF32(0f); writeF32(64f)
+                writeF32(128f); writeF32(128f); writeF32(64f)
+                writeF32(0f); writeF32(128f); writeF32(64f)
+
+                // Nodes: 2 quads referencing Surf 0 (PF_Unlit) and Surf 1 (PF_Translucent)
+                writeArrCount(2)
+                for (n in 0 until 2) {
+                    writeF32(0f); writeF32(0f); writeF32(1f); writeF32(64f) // Plane
+                    writeU32(1u); writeU32(0u) // ZoneMask
+                    writeU8(0) // NodeFlags
+                    writeIdx(n * 4) // iVertPool
+                    writeIdx(n)     // iSurf
+                    writeIdx(-1); writeIdx(-1); writeIdx(-1) // iBack, iFront, iPlane
+                    writeIdx(-1); writeIdx(-1) // iCollisionBound, iRenderBound
+                    writeU8(0); writeU8(0) // iZone[0..1]
+                    writeU8(4) // NumVertices
+                    if (leafI16) {
+                        writeI16(-1); writeI16(-1)
+                    } else {
+                        writeI32(-1); writeI32(-1)
+                    }
+                }
+
+                // Surfs: Surf 0 = Urban.Floor01 (PF_Unlit), Surf 1 = Urban.Glass01 (PF_Translucent)
+                writeArrCount(2)
+                // Surf 0
+                writeIdx(-3) // Urban.Floor01
+                writeU32(com.example.engine.XcmBspParser.PF_UNLIT)
+                writeIdx(0); writeIdx(0); writeIdx(1); writeIdx(2) // pBase, vNormal, vTexU, vTexV
+                writeIdx(-1); writeIdx(-1) // iLightMap, iBrushPoly
+                writeI16(0); writeI16(0)   // PanU, PanV
+                writeIdx(0) // Actor
+                // Surf 1
+                writeIdx(-2) // Urban.Glass01
+                writeU32(0x00000004u) // PF_Translucent
+                writeIdx(0); writeIdx(0); writeIdx(1); writeIdx(2)
+                writeIdx(-1); writeIdx(-1)
+                writeI16(64); writeI16(0) // PanU = 64 -> +0.25 UV shift
+                writeIdx(0) // Actor
+
+                // Verts: 8 FVert entries (2 quads)
+                writeArrCount(8)
+                for (rep in 0 until 2) {
+                    for (pIdx in 0 until 4) {
+                        writeIdx(pIdx) // pVertex
+                        writeIdx(-1)   // iSide
+                    }
+                }
+            }.toByteArray()
+        }
+
+        val nameOffset = 64
+        val importOffset = nameOffset + nameTable.size
+        val exportOffset = importOffset + importTable.size
+
+        fun buildExport(serialOffset: Int): ByteArray = ByteArrayBuilder().apply {
+            writeCompactIndex(-4) // classRef -> Import "Model"
+            writeCompactIndex(0)  // superRef
+            writeI32(0)           // packageRef
+            writeCompactIndex(9)  // objectName -> "MyLevel"
+            writeU32(0u)          // objectFlags
+            writeCompactIndex(modelPayload.size)
+            writeCompactIndex(serialOffset)
+        }.toByteArray()
+
+        val exportSize = buildExport(exportOffset + 32).size
+        val serialOffset = exportOffset + exportSize
+        val exportTable = buildExport(serialOffset)
+        assertEquals(exportSize, exportTable.size)
+
+        return ByteArrayBuilder().apply {
+            writeU32(UE1_PACKAGE_MAGIC)
+            writeI16(69)
+            writeI16(0)
+            writeU32(0u)
+            writeI32(names.size)
+            writeI32(nameOffset)
+            writeI32(1)
+            writeI32(exportOffset)
+            writeI32(4)
+            writeI32(importOffset)
+            repeat(16) { writeU8(0x20 + it) }
+            writeI32(1)
+            writeI32(1)
+            writeI32(names.size)
+            writeBytes(nameTable)
+            writeBytes(importTable)
+            writeBytes(exportTable)
+            writeBytes(modelPayload)
+        }.toByteArray()
+    }
+
+    @Test
+    fun decodesCustomXcmTTransOwnerAndLeaf16UModel() {
+        val pkgBytes = buildSyntheticUModelXcm(transArrayOwner = true, leafI16 = true)
+        val res = com.example.engine.XcmBspParser.parseBytes(pkgBytes, "Maps/Enforcer01.xcm")
+        assertTrue("Expected TTrans+Leaf16 decode ok: ${res.error}", res.ok)
+        assertEquals(com.example.engine.XcmFormat.UE1_PACKAGE_BSP, res.format)
+        assertEquals("UE1 v69 (TTrans + Leaf16)", res.profileName)
+        assertEquals(listOf("urban"), res.referencedPackages)
+
+        val scene = res.scene!!
+        assertEquals("UE1 v69 (TTrans + Leaf16)", scene.formatLabel)
+        assertEquals(2, scene.nodeCount)
+        assertEquals(2, scene.polygonCount)
+        assertEquals(4, scene.triangleCount)
+        assertEquals(12, scene.vertexCount)
+        assertEquals(2, scene.batches.size)
+
+        val floorBatch = scene.batches.first { it.textureKey == "urban.floor01" }
+        val glassBatch = scene.batches.first { it.textureKey == "urban.glass01" }
+        assertTrue(floorBatch.unlit)
+        assertFalse(floorBatch.translucent)
+        assertTrue(glassBatch.translucent)
+        assertFalse(glassBatch.unlit)
+
+        // Vertex 0: UE (0,0,64) * 1/64 -> GL (0,1,0)
+        assertEquals(0f, floorBatch.interleavedVertices[0], 1e-4f)
+        assertEquals(1f, floorBatch.interleavedVertices[1], 1e-4f)
+        assertEquals(0f, floorBatch.interleavedVertices[2], 1e-4f)
+        // Vertex 2 (128,128,64) on floor -> UV (0.5, 0.5)
+        assertEquals(0.5f, floorBatch.interleavedVertices[2 * 8 + 6], 1e-4f)
+        assertEquals(0.5f, floorBatch.interleavedVertices[2 * 8 + 7], 1e-4f)
+        // Vertex 2 on glass (PanU=64) -> UV (0.75, 0.5)
+        assertEquals(0.75f, glassBatch.interleavedVertices[2 * 8 + 6], 1e-4f)
+        assertEquals(0.5f, glassBatch.interleavedVertices[2 * 8 + 7], 1e-4f)
+    }
+
+    @Test
+    fun decodesCustomXcmInt32IndexUModel() {
+        val pkgBytes = buildSyntheticUModelXcm(int32Indices = true)
+        val res = com.example.engine.XcmBspParser.parseBytes(pkgBytes, "Maps/EnforcerInt32.xcm")
+        assertTrue("Expected Int32 Refs decode ok: ${res.error}", res.ok)
+        assertEquals("UE1 v69 (Int32 Refs)", res.profileName)
+        val scene = res.scene!!
+        assertEquals(2, scene.nodeCount)
+        assertEquals(4, scene.triangleCount)
+        assertEquals(2, scene.batches.size)
+        val floorBatch = scene.batches.first { it.textureKey == "urban.floor01" }
+        assertEquals(0.5f, floorBatch.interleavedVertices[2 * 8 + 6], 1e-4f)
+        assertEquals(0.5f, floorBatch.interleavedVertices[2 * 8 + 7], 1e-4f)
+    }
+
+    @Test
+    fun reportsPostPropertyHexDiagnosticsForUnknownUModel() {
+        val pkgBytes = buildSyntheticUModelXcm(corruptPayload = true)
+        val res = com.example.engine.XcmBspParser.parseBytes(pkgBytes, "Maps/UnknownVariant.xcm")
+        assertFalse(res.ok)
+        assertTrue("Expected Export='MyLevel' in error: ${res.error}", res.error.contains("Export='MyLevel'"))
+        assertTrue("Expected hex@ dump in error: ${res.error}", res.error.contains("hex@"))
+    }
+
     private class ByteArrayBuilder {
         private val stream = java.io.ByteArrayOutputStream()
         val size: Int get() = stream.size()

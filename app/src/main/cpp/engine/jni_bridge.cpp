@@ -87,6 +87,8 @@ std::string upload_xcm_result(const std::vector<std::uint8_t>& bytes, enforcer::
     if (!parsed.ok) {
         return "{\"ok\":false,\"format\":\"" +
                json_escape(enforcer::XcmBspParser::format_name(parsed.format)) +
+               "\",\"profile\":\"" + json_escape(parsed.profile_name) +
+               "\",\"diagnostics\":\"" + json_escape(parsed.diagnostics) +
                "\",\"error\":\"" + json_escape(parsed.error) + "\"}";
     }
 
@@ -97,24 +99,26 @@ std::string upload_xcm_result(const std::vector<std::uint8_t>& bytes, enforcer::
             : nullptr;
     auto textures = collect_bsp_textures(bytes, pkg_ptr, parsed.referenced_packages);
 
+    const std::size_t node_count = parsed.scene.node_count;
     const std::size_t tri_count = parsed.scene.triangle_count;
     const std::size_t poly_count = parsed.scene.polygon_count;
     const std::size_t vert_count = parsed.scene.vertex_count;
     const std::size_t batch_count = parsed.scene.batches.size();
     const std::size_t tex_count = textures.size();
     const std::string fmt_label = enforcer::XcmBspParser::format_name(parsed.format);
+    const std::string profile = parsed.profile_name.empty() ? fmt_label : parsed.profile_name;
+    const std::string diag = parsed.diagnostics.empty() ? parsed.scene.parse_diagnostics : parsed.diagnostics;
     g_renderer.set_bsp_scene(std::move(parsed.scene), std::move(textures));
 
-    char buf[384];
-    std::snprintf(
-        buf,
-        sizeof(buf),
-        "{\"ok\":true,\"format\":\"%s\",\"polygons\":%zu,\"vertices\":%zu,"
-        "\"triangles\":%zu,\"batches\":%zu,\"textures\":%zu}",
-        json_escape(fmt_label).c_str(),
-        poly_count, vert_count, tri_count, batch_count, tex_count
-    );
-    return buf;
+    return "{\"ok\":true,\"format\":\"" + json_escape(fmt_label) +
+           "\",\"profile\":\"" + json_escape(profile) +
+           "\",\"nodes\":" + std::to_string(node_count) +
+           ",\"polygons\":" + std::to_string(poly_count) +
+           ",\"vertices\":" + std::to_string(vert_count) +
+           ",\"triangles\":" + std::to_string(tri_count) +
+           ",\"batches\":" + std::to_string(batch_count) +
+           ",\"textures\":" + std::to_string(tex_count) +
+           ",\"diagnostics\":\"" + json_escape(diag) + "\"}";
 }
 
 std::string load_bsp_common(const std::vector<std::uint8_t>& bytes, const std::string& label) {

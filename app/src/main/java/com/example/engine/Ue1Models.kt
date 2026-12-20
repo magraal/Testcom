@@ -123,7 +123,8 @@ data class BspMaterialBatch(
     val translucent: Boolean,
     val twoSided: Boolean,
     /** Interleaved triangle vertices: x, y, z, nx, ny, nz, u, v (8 floats per vertex). */
-    val interleavedVertices: FloatArray
+    val interleavedVertices: FloatArray,
+    val unlit: Boolean = false
 ) {
     val vertexCount: Int get() = interleavedVertices.size / 8
     val triangleCount: Int get() = vertexCount / 3
@@ -137,6 +138,7 @@ data class BspMaterialBatch(
             masked == other.masked &&
             translucent == other.translucent &&
             twoSided == other.twoSided &&
+            unlit == other.unlit &&
             interleavedVertices.contentEquals(other.interleavedVertices)
     }
 
@@ -144,6 +146,7 @@ data class BspMaterialBatch(
         var result = textureKey.hashCode()
         result = 31 * result + textureRef
         result = 31 * result + polyFlags.hashCode()
+        result = 31 * result + unlit.hashCode()
         result = 31 * result + interleavedVertices.contentHashCode()
         return result
     }
@@ -171,7 +174,8 @@ data class BspScene(
     val referencedPackages: List<String> = emptyList(),
     val polygonCount: Int = nodeCount,
     val vertexCount: Int = batches.sumOf { it.vertexCount },
-    val formatLabel: String = XcmFormat.UE1_PACKAGE_BSP.label
+    val formatLabel: String = XcmFormat.UE1_PACKAGE_BSP.label,
+    val parseDiagnostics: String = ""
 )
 
 data class Ue1Palette(
