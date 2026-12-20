@@ -3,6 +3,7 @@ package com.example.engine
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
+import android.util.Log
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -80,6 +81,12 @@ class Gles3ViewportRenderer(
 
     private val gpuBatches = ArrayList<GpuBspBatch>()
     private val gpuTextures = LinkedHashMap<String, GpuTexture>()
+    private var textureUploadQueue: List<Ue1DecodedTexture> = emptyList()
+    private var textureUploadCursor = 0
+    private val failedTextureKeys = HashSet<String>()
+    private val warnedTextureKeys = HashSet<String>()
+    private var textureWarnCount = 0
+    private var defaultTexId = 0
     private var hasLoadedBsp = false
     private var activeMapLabel = ""
     private var activeTriangleCount = 0
@@ -205,6 +212,12 @@ class Gles3ViewportRenderer(
         // EGL context was recreated; drop stale GL handles without freeing on dead context.
         gpuBatches.clear()
         gpuTextures.clear()
+        textureUploadQueue = emptyList()
+        textureUploadCursor = 0
+        failedTextureKeys.clear()
+        warnedTextureKeys.clear()
+        textureWarnCount = 0
+        defaultTexId = 0
         hasLoadedBsp = false
 
         GLES30.glClearColor(0.039f, 0.059f, 0.078f, 1f)
@@ -233,6 +246,7 @@ class Gles3ViewportRenderer(
         }
 
         buildBuffers()
+        createDefaultTexture()
 
         synchronized(sceneLock) {
             if (currentScene != null) {
@@ -256,6 +270,140 @@ class Gles3ViewportRenderer(
         GLES30.glViewport(0, 0, surfaceWidth, surfaceHeight)
     }
 
+    private fun createDefaultTexture() {
+        val idBuf = IntArray(1)
+        if (defaultTexId != 0) {
+            idBuf[0] = defaultTexId
+            GLES30.glDeleteTextures(1, idBuf, 0)
+            defaultTexId = 0
+        }
+        val fallbackRgba = byteArrayOf(
+            230.toByte(), 236.toByte(), 242.toByte(), 255.toByte(),
+            196.toByte(), 206.toByte(), 216.toByte(), 255.toByte(),
+            196.toByte(), 206.toByte(), 216.toByte(), 255.toByte(),
+            230.toByte(), 236.toByte(), 242.toByte(), 255.toByte()
+        )
+        val buf = ByteBuffer.allocateDirect(fallbackRgba.size)
+            .order(ByteOrder.nativeOrder())
+            .put(fallbackRgba)
+        buf.position(0)
+        GLES30.glGenTextures(1, idBuf, 0)
+        if (idBuf[0] == 0) return
+        defaultTexId = idBuf[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, defaultTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_REPEAT)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, 2, 2, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf
+        )
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+    }
+
+    private fun logTextureWarningThrottled(batchIndex: Int, textureKey: String, reason: String) {
+        val key = textureKey.ifBlank { "<null>" }
+        if (!warnedTextureKeys.add(key)) return
+        if (textureWarnCount >= MAX_TEXTURE_WARNINGS) return
+        textureWarnCount++
+        runCatching {
+            Log.w(
+                TAG,
+                "BSP texture fallback: map='$activeMapLabel' batch=$batchIndex tex='$key' reason='$reason'"
+            )
+            if (textureWarnCount == MAX_TEXTURE_WARNINGS) {
+                Log.w(TAG, "BSP texture fallback warnings throttled for map='$activeMapLabel'")
+            }
+        }
+    }
+
+    private fun uploadTextureSafe(tex: Ue1DecodedTexture?): Boolean {
+        if (tex == null) {
+            logTextureWarningThrottled(0, "<null>", "null_texture")
+            return false
+        }
+        val w = tex.width
+        val h = tex.height
+        val pixelCountLong = w.toLong() * h.toLong()
+        val expectedBytes = pixelCountLong * 4L
+        if (w <= 0 || h <= 0 || w > MAX_TEX_DIM || h > MAX_TEX_DIM ||
+            pixelCountLong <= 0L || expectedBytes > Int.MAX_VALUE.toLong()
+        ) {
+            failedTextureKeys += tex.key
+            logTextureWarningThrottled(0, tex.key, "invalid_dimensions")
+            return false
+        }
+        val expected = expectedBytes.toInt()
+        if (tex.rgbaPixels.isEmpty() || tex.rgbaPixels.size < expected) {
+            failedTextureKeys += tex.key
+            logTextureWarningThrottled(0, tex.key, "truncated_pixel_buffer")
+            return false
+        }
+
+        // Clear any stale GL error before uploading this texture.
+        while (GLES30.glGetError() != GLES30.GL_NO_ERROR) {}
+
+        val texIdBuf = IntArray(1)
+        GLES30.glGenTextures(1, texIdBuf, 0)
+        val texId = texIdBuf[0]
+        if (texId == 0) {
+            failedTextureKeys += tex.key
+            logTextureWarningThrottled(0, tex.key, "glGenTextures_failed")
+            return false
+        }
+
+        val pixelBuf = ByteBuffer.allocateDirect(expected)
+            .order(ByteOrder.nativeOrder())
+            .put(tex.rgbaPixels, 0, expected)
+        pixelBuf.position(0)
+
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_REPEAT)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixelBuf
+        )
+        val err = GLES30.glGetError()
+        if (err != GLES30.GL_NO_ERROR) {
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+            texIdBuf[0] = texId
+            GLES30.glDeleteTextures(1, texIdBuf, 0)
+            failedTextureKeys += tex.key
+            logTextureWarningThrottled(0, tex.key, "glTexImage2D_error_$err")
+            return false
+        }
+        GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+
+        gpuTextures[tex.key]?.let { prev ->
+            if (prev.id != 0) {
+                texIdBuf[0] = prev.id
+                GLES30.glDeleteTextures(1, texIdBuf, 0)
+            }
+        }
+        gpuTextures[tex.key] = GpuTexture(texId, w, h, tex.masked)
+        return true
+    }
+
+    private fun pumpTextureUploadQueue() {
+        if (textureUploadCursor >= textureUploadQueue.size) return
+        var uploaded = 0
+        while (textureUploadCursor < textureUploadQueue.size && uploaded < MAX_TEXTURES_PER_FRAME) {
+            val tex = textureUploadQueue[textureUploadCursor++]
+            if (uploadTextureSafe(tex)) uploaded++
+        }
+        if (textureUploadCursor >= textureUploadQueue.size) {
+            textureUploadQueue = emptyList()
+            textureUploadCursor = 0
+        }
+    }
+
     private fun releaseBspResources() {
         val idBuf = IntArray(1)
         for (b in gpuBatches) {
@@ -269,6 +417,11 @@ class Gles3ViewportRenderer(
             if (t.id != 0) { idBuf[0] = t.id; GLES30.glDeleteTextures(1, idBuf, 0) }
         }
         gpuTextures.clear()
+        textureUploadQueue = emptyList()
+        textureUploadCursor = 0
+        failedTextureKeys.clear()
+        warnedTextureKeys.clear()
+        textureWarnCount = 0
         hasLoadedBsp = false
         activeMapLabel = ""
         activeTriangleCount = 0
@@ -296,43 +449,16 @@ class Gles3ViewportRenderer(
             releaseBspResources()
             return
         }
-        val scene = sceneToUpload ?: return
+        val scene = sceneToUpload ?: run {
+            pumpTextureUploadQueue()
+            return
+        }
 
         releaseBspResources()
-
-        val texIdBuf = IntArray(1)
-        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
-        for (tex in texturesToUpload) {
-            val expected = tex.width * tex.height * 4
-            if (tex.width <= 0 || tex.height <= 0 || tex.rgbaPixels.size < expected) continue
-
-            val pixelBuf = ByteBuffer.allocateDirect(expected)
-                .order(ByteOrder.nativeOrder())
-                .put(tex.rgbaPixels, 0, expected)
-            pixelBuf.position(0)
-
-            GLES30.glGenTextures(1, texIdBuf, 0)
-            val texId = texIdBuf[0]
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_REPEAT)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-            GLES30.glTexImage2D(
-                GLES30.GL_TEXTURE_2D,
-                0,
-                GLES30.GL_RGBA8,
-                tex.width,
-                tex.height,
-                0,
-                GLES30.GL_RGBA,
-                GLES30.GL_UNSIGNED_BYTE,
-                pixelBuf
-            )
-            GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
-            gpuTextures[tex.key] = GpuTexture(texId, tex.width, tex.height, tex.masked)
-        }
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        activeMapLabel = scene.mapLabel
+        textureUploadQueue = texturesToUpload
+        textureUploadCursor = 0
+        pumpTextureUploadQueue()
 
         for (batch in scene.batches) {
             val data = batch.interleavedVertices
@@ -360,7 +486,6 @@ class Gles3ViewportRenderer(
         }
 
         hasLoadedBsp = gpuBatches.isNotEmpty()
-        activeMapLabel = scene.mapLabel
         activeTriangleCount = scene.triangleCount
         activeBoundsCenter = scene.boundsCenter
         activeBoundsRadius = max(1f, scene.boundsRadius)
@@ -472,9 +597,10 @@ class Gles3ViewportRenderer(
                 GLES30.glUniform1f(bspFogEndLoc, zFar)
 
                 GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-                fun drawBatch(b: GpuBspBatch) {
+                fun drawBatch(batchIdx: Int, b: GpuBspBatch) {
+                    if (b.vao == 0 || b.vertexCount < 3) return
                     val tex = gpuTextures[b.textureKey]
-                    if (mode == RenderMode.TEXTURED && tex != null) {
+                    if (mode == RenderMode.TEXTURED && tex != null && tex.id != 0) {
                         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex.id)
                         GLES30.glUniform1i(bspUseTexLoc, 1)
                         GLES30.glUniform2f(
@@ -484,7 +610,14 @@ class Gles3ViewportRenderer(
                         )
                         GLES30.glUniform1i(bspMaskedLoc, if (b.masked || tex.masked) 1 else 0)
                     } else {
-                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+                        if (mode == RenderMode.TEXTURED &&
+                            textureUploadQueue.isEmpty() &&
+                            b.textureKey != "__untextured__" &&
+                            b.textureKey !in failedTextureKeys
+                        ) {
+                            logTextureWarningThrottled(batchIdx, b.textureKey, "missing_or_unloaded")
+                        }
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, defaultTexId)
                         GLES30.glUniform1i(bspUseTexLoc, 0)
                         GLES30.glUniform2f(bspUvScaleLoc, 1f, 1f)
                         GLES30.glUniform1i(bspMaskedLoc, 0)
@@ -503,13 +636,15 @@ class Gles3ViewportRenderer(
                 }
 
                 // Pass 1: opaque and alpha-masked geometry
-                for (b in gpuBatches) {
-                    if (!b.translucent) drawBatch(b)
+                for (i in gpuBatches.indices) {
+                    val b = gpuBatches[i]
+                    if (!b.translucent) drawBatch(i, b)
                 }
                 // Pass 2: translucent surfaces with depth writes disabled
                 GLES30.glDepthMask(false)
-                for (b in gpuBatches) {
-                    if (b.translucent) drawBatch(b)
+                for (i in gpuBatches.indices) {
+                    val b = gpuBatches[i]
+                    if (b.translucent) drawBatch(i, b)
                 }
                 GLES30.glDepthMask(true)
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
@@ -727,6 +862,10 @@ class Gles3ViewportRenderer(
     }
 
     companion object {
+        private const val TAG = "EnforcerGles3"
+        private const val MAX_TEX_DIM = 2048
+        private const val MAX_TEXTURES_PER_FRAME = 8
+        private const val MAX_TEXTURE_WARNINGS = 16
         private const val LINE_FLOATS_PER_VERTEX = 7
         private const val BSP_FLOATS_PER_VERTEX = 8
 

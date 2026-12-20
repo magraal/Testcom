@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <vector>
 
 namespace enforcer {
@@ -14,6 +15,9 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kDegToRad = kPi / 180.0f;
+constexpr std::int32_t kMaxTexDim = 2048;
+constexpr std::size_t kMaxTexturesPerFrame = 8;
+constexpr int kMaxTextureWarnings = 16;
 
 constexpr const char* kLineVertexShaderSrc = R"(#version 300 es
 precision highp float;
@@ -148,11 +152,165 @@ void Gles3Renderer::release_bsp_resources() noexcept {
         if (tex.id != 0) glDeleteTextures(1, &tex.id);
     }
     gpu_textures_.clear();
+    texture_upload_queue_.clear();
+    texture_upload_cursor_ = 0;
+    failed_texture_keys_.clear();
+    warned_texture_keys_.clear();
+    texture_warn_count_ = 0;
+    active_map_gl_.clear();
     has_loaded_bsp_ = false;
+}
+
+void Gles3Renderer::create_default_texture() noexcept {
+    if (default_tex_id_ != 0) {
+        glDeleteTextures(1, &default_tex_id_);
+        default_tex_id_ = 0;
+    }
+    // 2x2 neutral matte fallback texture so missing/invalid UTexture surfaces never crash or bind null.
+    const std::uint8_t fallback_rgba[16] = {
+        230, 236, 242, 255,   196, 206, 216, 255,
+        196, 206, 216, 255,   230, 236, 242, 255,
+    };
+    glGenTextures(1, &default_tex_id_);
+    if (default_tex_id_ == 0) {
+        ENF_LOGW("Failed allocating default 2x2 fallback GL texture.");
+        return;
+    }
+    glBindTexture(GL_TEXTURE_2D, default_tex_id_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, fallback_rgba);
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+void Gles3Renderer::log_texture_warning_throttled(
+    std::string_view map_label,
+    std::size_t batch_index,
+    std::string_view texture_key,
+    const char* reason
+) noexcept {
+    const std::string key_str(texture_key.empty() ? "<null>" : texture_key);
+    if (!warned_texture_keys_.insert(key_str).second) {
+        return;
+    }
+    if (texture_warn_count_ >= kMaxTextureWarnings) {
+        return;
+    }
+    ++texture_warn_count_;
+    ENF_LOGW("BSP texture fallback: map='%s' batch=%zu tex='%s' reason='%s'",
+             std::string(map_label).c_str(),
+             batch_index,
+             key_str.c_str(),
+             reason ? reason : "unknown");
+    if (texture_warn_count_ == kMaxTextureWarnings) {
+        ENF_LOGW("BSP texture fallback warnings throttled for map='%s' (limit=%d)",
+                 std::string(map_label).c_str(), kMaxTextureWarnings);
+    }
+}
+
+bool Gles3Renderer::upload_texture_safe(
+    const Ue1DecodedTexture* tex,
+    std::string_view map_label
+) noexcept {
+    if (tex == nullptr) {
+        log_texture_warning_throttled(map_label, 0, "<null>", "null_texture_ptr");
+        return false;
+    }
+    if (tex->width <= 0 || tex->height <= 0 ||
+        tex->width > kMaxTexDim || tex->height > kMaxTexDim) {
+        failed_texture_keys_.insert(tex->key);
+        log_texture_warning_throttled(map_label, 0, tex->key, "invalid_dimensions");
+        return false;
+    }
+    const std::size_t w_sz = static_cast<std::size_t>(tex->width);
+    const std::size_t h_sz = static_cast<std::size_t>(tex->height);
+    if (w_sz > std::numeric_limits<std::size_t>::max() / h_sz) {
+        failed_texture_keys_.insert(tex->key);
+        log_texture_warning_throttled(map_label, 0, tex->key, "dimension_overflow");
+        return false;
+    }
+    const std::size_t pixels = w_sz * h_sz;
+    if (pixels > std::numeric_limits<std::size_t>::max() / 4U ||
+        tex->rgba_pixels.empty() || tex->rgba_pixels.size() < pixels * 4U) {
+        failed_texture_keys_.insert(tex->key);
+        log_texture_warning_throttled(map_label, 0, tex->key, "truncated_pixel_buffer");
+        return false;
+    }
+
+    // Clear stale GL error state before upload so we detect errors from this texture only.
+    while (glGetError() != GL_NO_ERROR) {}
+
+    GLuint tex_id = 0;
+    glGenTextures(1, &tex_id);
+    if (tex_id == 0) {
+        failed_texture_keys_.insert(tex->key);
+        log_texture_warning_throttled(map_label, 0, tex->key, "glGenTextures_failed");
+        return false;
+    }
+    glBindTexture(GL_TEXTURE_2D, tex_id);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(
+        GL_TEXTURE_2D,
+        0,
+        GL_RGBA8,
+        tex->width,
+        tex->height,
+        0,
+        GL_RGBA,
+        GL_UNSIGNED_BYTE,
+        tex->rgba_pixels.data()
+    );
+    const GLenum upload_err = glGetError();
+    if (upload_err != GL_NO_ERROR) {
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glDeleteTextures(1, &tex_id);
+        failed_texture_keys_.insert(tex->key);
+        log_texture_warning_throttled(map_label, 0, tex->key, "glTexImage2D_error");
+        return false;
+    }
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    if (const auto existing = gpu_textures_.find(tex->key); existing != gpu_textures_.end()) {
+        if (existing->second.id != 0) glDeleteTextures(1, &existing->second.id);
+    }
+    gpu_textures_[tex->key] = GpuTexture{tex_id, tex->width, tex->height, tex->masked};
+    return true;
+}
+
+void Gles3Renderer::pump_texture_upload_queue() noexcept {
+    if (texture_upload_cursor_ >= texture_upload_queue_.size()) {
+        return;
+    }
+    std::size_t uploaded_this_frame = 0;
+    while (texture_upload_cursor_ < texture_upload_queue_.size() &&
+           uploaded_this_frame < kMaxTexturesPerFrame) {
+        const Ue1DecodedTexture& tex = texture_upload_queue_[texture_upload_cursor_++];
+        if (upload_texture_safe(&tex, active_map_gl_)) {
+            ++uploaded_this_frame;
+        }
+    }
+    if (texture_upload_cursor_ >= texture_upload_queue_.size()) {
+        texture_upload_queue_.clear();
+        texture_upload_cursor_ = 0;
+    }
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    telemetry_.uploaded_textures = gpu_textures_.size();
 }
 
 void Gles3Renderer::release_gl_resources() noexcept {
     release_bsp_resources();
+    if (default_tex_id_ != 0) {
+        glDeleteTextures(1, &default_tex_id_);
+        default_tex_id_ = 0;
+    }
     if (vbo_grid_ != 0) {
         glDeleteBuffers(1, &vbo_grid_);
         vbo_grid_ = 0;
@@ -318,6 +476,7 @@ void Gles3Renderer::on_surface_created() {
     }
 
     build_scene_buffers();
+    create_default_texture();
 
     const char* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
     const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
@@ -404,58 +563,53 @@ void Gles3Renderer::clear_bsp_scene() {
     pending_textures_.clear();
 }
 
-void Gles3Renderer::process_pending_scene_locked() {
-    if (pending_clear_bsp_) {
+void Gles3Renderer::process_pending_scene() {
+    bool should_clear = false;
+    bool has_new_scene = false;
+    BspScene scene{};
+    std::vector<Ue1DecodedTexture> textures;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (pending_clear_bsp_) {
+            should_clear = true;
+            pending_clear_bsp_ = false;
+        } else if (has_pending_bsp_) {
+            scene = std::move(pending_scene_);
+            textures = std::move(pending_textures_);
+            pending_scene_ = {};
+            pending_textures_.clear();
+            has_pending_bsp_ = false;
+            has_new_scene = true;
+        }
+    }
+
+    if (should_clear) {
         release_bsp_resources();
-        pending_clear_bsp_ = false;
+        std::lock_guard<std::mutex> lock(state_mutex_);
         telemetry_.bsp_triangles = 0;
         telemetry_.bsp_batches = 0;
         telemetry_.uploaded_textures = 0;
         telemetry_.active_map.clear();
         return;
     }
-    if (!has_pending_bsp_) {
+
+    if (!has_new_scene) {
+        pump_texture_upload_queue();
         return;
     }
 
     release_bsp_resources();
-    BspScene scene = std::move(pending_scene_);
-    std::vector<Ue1DecodedTexture> textures = std::move(pending_textures_);
-    has_pending_bsp_ = false;
+    active_map_gl_ = scene.map_label;
+    texture_upload_queue_ = std::move(textures);
+    texture_upload_cursor_ = 0;
 
-    for (const auto& tex : textures) {
-        if (tex.width <= 0 || tex.height <= 0 || tex.rgba_pixels.empty()) continue;
-        const std::size_t expected = static_cast<std::size_t>(tex.width) *
-                                     static_cast<std::size_t>(tex.height) * 4U;
-        if (tex.rgba_pixels.size() < expected) continue;
-
-        GLuint tex_id = 0;
-        glGenTextures(1, &tex_id);
-        glBindTexture(GL_TEXTURE_2D, tex_id);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexImage2D(
-            GL_TEXTURE_2D,
-            0,
-            GL_RGBA8,
-            tex.width,
-            tex.height,
-            0,
-            GL_RGBA,
-            GL_UNSIGNED_BYTE,
-            tex.rgba_pixels.data()
-        );
-        glGenerateMipmap(GL_TEXTURE_2D);
-        gpu_textures_[tex.key] = GpuTexture{tex_id, tex.width, tex.height, tex.masked};
-    }
-    glBindTexture(GL_TEXTURE_2D, 0);
+    // Upload the first small chunk immediately without holding state_mutex_;
+    // remaining textures stream incrementally on subsequent frames to avoid ANRs.
+    pump_texture_upload_queue();
 
     gpu_batches_.reserve(scene.batches.size());
     for (const auto& batch : scene.batches) {
-        if (batch.vertices.empty()) continue;
+        if (batch.vertices.size() < 3) continue;
         GpuBspBatch gpu{};
         gpu.texture_key = batch.texture_key;
         gpu.fallback_color = deterministic_color(batch.texture_key);
@@ -511,19 +665,25 @@ void Gles3Renderer::process_pending_scene_locked() {
     }
     glBindVertexArray(0);
 
-    has_loaded_bsp_ = !gpu_batches_.empty();
-    active_bounds_center_ = scene.bounds_center;
-    active_bounds_radius_ = std::max(1.0f, scene.bounds_radius);
-    if (has_loaded_bsp_) {
-        apply_frame_camera_locked(active_bounds_center_, active_bounds_radius_);
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        has_loaded_bsp_ = !gpu_batches_.empty();
+        active_bounds_center_ = scene.bounds_center;
+        active_bounds_radius_ = std::max(1.0f, scene.bounds_radius);
+        if (has_loaded_bsp_) {
+            apply_frame_camera_locked(active_bounds_center_, active_bounds_radius_);
+        }
+        telemetry_.bsp_triangles = scene.triangle_count;
+        telemetry_.bsp_batches = gpu_batches_.size();
+        telemetry_.uploaded_textures = gpu_textures_.size();
+        telemetry_.active_map = scene.map_label;
     }
-    telemetry_.bsp_triangles = scene.triangle_count;
-    telemetry_.bsp_batches = gpu_batches_.size();
-    telemetry_.uploaded_textures = gpu_textures_.size();
-    telemetry_.active_map = scene.map_label;
 
-    ENF_LOGI("Uploaded BSP '%s': %zu tris, %zu batches, %zu P8 textures",
-             scene.map_label.c_str(), scene.triangle_count, gpu_batches_.size(), gpu_textures_.size());
+    ENF_LOGI("Uploaded BSP '%s': %zu tris, %zu batches, %zu/%zu P8 textures uploaded (remaining=%zu)",
+             scene.map_label.c_str(), scene.triangle_count, gpu_batches_.size(),
+             gpu_textures_.size(),
+             gpu_textures_.size() + (texture_upload_queue_.size() - texture_upload_cursor_),
+             texture_upload_queue_.size() - texture_upload_cursor_);
 }
 
 CameraTelemetry Gles3Renderer::telemetry() const {
@@ -594,13 +754,16 @@ void Gles3Renderer::on_draw_frame() {
     last_frame_ns_ = now;
     dt = std::clamp(dt, 0.0f, 0.05f);
 
+    // Perform GL buffer & incremental texture uploads WITHOUT holding state_mutex_
+    // so UI-thread telemetry and input calls never stall (prevents ANRs).
+    process_pending_scene();
+
     float pos_x = 0.0f, pos_y = 0.0f, pos_z = 0.0f, yaw_deg = 0.0f, pitch_deg = 0.0f;
     RenderMode mode = RenderMode::Textured;
     float bounds_radius = 10.0f;
     bool has_bsp = false;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        process_pending_scene_locked();
         has_bsp = has_loaded_bsp_;
         bounds_radius = active_bounds_radius_;
         mode = render_mode_;
@@ -672,9 +835,13 @@ void Gles3Renderer::on_draw_frame() {
             glUniform1f(bsp_fog_end_loc_, z_far);
 
             glActiveTexture(GL_TEXTURE0);
-            auto draw_batch = [&](const GpuBspBatch& batch) {
+            auto draw_batch = [&](std::size_t batch_idx, const GpuBspBatch& batch) {
+                if (batch.vao == 0 || batch.vertex_count < 3) {
+                    return;
+                }
                 const auto tex_it = gpu_textures_.find(batch.texture_key);
-                const bool use_tex = (mode == RenderMode::Textured && tex_it != gpu_textures_.end());
+                const bool tex_ready = (tex_it != gpu_textures_.end() && tex_it->second.id != 0);
+                const bool use_tex = (mode == RenderMode::Textured && tex_ready);
                 if (use_tex) {
                     const auto& tex = tex_it->second;
                     glBindTexture(GL_TEXTURE_2D, tex.id);
@@ -684,7 +851,13 @@ void Gles3Renderer::on_draw_frame() {
                                 256.0f / static_cast<float>(std::max(1, tex.height)));
                     glUniform1i(bsp_masked_loc_, (batch.masked || tex.masked) ? 1 : 0);
                 } else {
-                    glBindTexture(GL_TEXTURE_2D, 0);
+                    if (mode == RenderMode::Textured && texture_upload_cursor_ == 0 &&
+                        texture_upload_queue_.empty() &&
+                        batch.texture_key != "__untextured__" &&
+                        failed_texture_keys_.find(batch.texture_key) == failed_texture_keys_.end()) {
+                        log_texture_warning_throttled(active_map_gl_, batch_idx, batch.texture_key, "missing_or_unloaded");
+                    }
+                    glBindTexture(GL_TEXTURE_2D, default_tex_id_);
                     glUniform1i(bsp_use_tex_loc_, 0);
                     glUniform2f(bsp_uv_scale_loc_, 1.0f, 1.0f);
                     glUniform1i(bsp_masked_loc_, 0);
@@ -701,13 +874,13 @@ void Gles3Renderer::on_draw_frame() {
             };
 
             // Pass 1: opaque and alpha-masked geometry
-            for (const auto& batch : gpu_batches_) {
-                if (!batch.translucent) draw_batch(batch);
+            for (std::size_t i = 0; i < gpu_batches_.size(); ++i) {
+                if (!gpu_batches_[i].translucent) draw_batch(i, gpu_batches_[i]);
             }
             // Pass 2: translucent surfaces with depth writes disabled
             glDepthMask(GL_FALSE);
-            for (const auto& batch : gpu_batches_) {
-                if (batch.translucent) draw_batch(batch);
+            for (std::size_t i = 0; i < gpu_batches_.size(); ++i) {
+                if (gpu_batches_[i].translucent) draw_batch(i, gpu_batches_[i]);
             }
             glDepthMask(GL_TRUE);
             glBindTexture(GL_TEXTURE_2D, 0);

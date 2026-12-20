@@ -54,9 +54,10 @@ object Ue1BspParser {
         pkg: Ue1PackageReport
     ): Map<String, TaggedProperty>? {
         val out = LinkedHashMap<String, TaggedProperty>()
-        for (iter in 0 until 512) {
+        for (iter in 0 until 4096) {
             val nameIdx = reader.readCompactIndex() ?: return null
-            val propName = resolveName(pkg, nameIdx)
+            if (nameIdx !in pkg.names.indices) return null
+            val propName = pkg.names[nameIdx].name
             if (propName == "None") return out
 
             if (reader.remaining < 1) return null
@@ -67,7 +68,8 @@ object Ue1BspParser {
 
             val structName = if (type == 10) {
                 val structIdx = reader.readCompactIndex() ?: return null
-                resolveName(pkg, structIdx)
+                if (structIdx !in pkg.names.indices) return null
+                pkg.names[structIdx].name
             } else {
                 ""
             }

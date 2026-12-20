@@ -20,10 +20,17 @@ enum class XcmFormat : int {
     XcmStandaloneBsp = 3,
 };
 
+/// How TTransArray<T> serializes its UObject* Owner compact-index reference.
+enum class TransOwnerMode : int {
+    None = 0,
+    Prefix = 1, // Custom build: Owner before Num
+    Suffix = 2, // Vanilla UE1 TTransArray: Owner after array elements
+};
+
 /// Wire-level serialization profile selected when decoding a UE1 / X-COM: Enforcer UModel export.
 struct XcmModelProfile {
     const char* name = "UE1 v69 (Standard)";
-    bool trans_array_owner = false; // TTransArray writes UObject* Owner compact-index before Num
+    TransOwnerMode trans_owner_mode = TransOwnerMode::None;
     bool leaf_i16 = false;          // FBspNode::iLeaf[2] serialized as SWORD (i16) instead of INT (i32)
     bool int32_indices = false;     // Node/Surf/Vert indices serialized as fixed i32 instead of CompactIndex
     bool has_surf_actor = true;     // FBspSurf includes trailing Actor object ref

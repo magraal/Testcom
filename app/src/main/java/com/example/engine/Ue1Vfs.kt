@@ -94,12 +94,25 @@ class Ue1Vfs {
         val normalized = normalizePath(mapQuery)
         val stem = normalized.substringAfterLast('/').substringBeforeLast('.')
         if (stem.isEmpty()) return null
-        val candidates = listOf(
+        val candidates = mutableListOf(
             "maps/$stem.xcm",
             "$stem.xcm",
             "maps/$stem.unr",
             "$stem.unr"
         )
+        if (stem.all { it in '0'..'9' }) {
+            val stems = if (stem.length == 1) listOf("0$stem", stem) else listOf(stem)
+            for (s in stems) {
+                candidates += "maps/map$s.xcm"
+                candidates += "map$s.xcm"
+                candidates += "maps/level$s.xcm"
+                candidates += "level$s.xcm"
+                candidates += "maps/map$s.unr"
+                candidates += "map$s.unr"
+                candidates += "maps/level$s.unr"
+                candidates += "level$s.unr"
+            }
+        }
         for (candidate in candidates) {
             resolve(candidate)?.let { return it }
         }
@@ -109,7 +122,10 @@ class Ue1Vfs {
     fun listMaps(): List<VfsEntry> =
         entriesByVirtualPath.values
             .filter { it.isMapFile }
-            .sortedWith(compareBy<VfsEntry> { if (it.extension == ".xcm") 0 else 1 }.thenBy { it.virtualPath })
+            .sortedWith(
+                compareBy<VfsEntry> { if (it.extension == ".xcm") 0 else 1 }
+                    .thenComparator { a, b -> naturalCompare(a.virtualPath, b.virtualPath) }
+            )
 
     fun indexDocumentTree(
         context: Context,
@@ -301,6 +317,45 @@ class Ue1Vfs {
             bytes < 1024 -> "$bytes B"
             bytes < 1024 * 1024 -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
             else -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+        }
+
+        internal fun naturalCompare(a: String, b: String): Int {
+            var i = 0
+            var j = 0
+            while (i < a.length && j < b.length) {
+                if (a[i] in '0'..'9' && b[j] in '0'..'9') {
+                    val iStart = i
+                    val jStart = j
+                    while (i < a.length && a[i] in '0'..'9') i++
+                    while (j < b.length && b[j] in '0'..'9') j++
+
+                    var ai = iStart
+                    var bj = jStart
+                    while (ai < i && a[ai] == '0') ai++
+                    while (bj < j && b[bj] == '0') bj++
+
+                    val aLen = i - ai
+                    val bLen = j - bj
+                    if (aLen != bLen) return if (aLen < bLen) -1 else 1
+                    for (k in 0 until aLen) {
+                        if (a[ai + k] != b[bj + k]) return if (a[ai + k] < b[bj + k]) -1 else 1
+                    }
+                    val aRaw = i - iStart
+                    val bRaw = j - jStart
+                    if (aRaw != bRaw) return if (aRaw < bRaw) -1 else 1
+                } else {
+                    val ca = a[i].lowercaseChar()
+                    val cb = b[j].lowercaseChar()
+                    if (ca != cb) return ca.compareTo(cb)
+                    i++
+                    j++
+                }
+            }
+            return when {
+                i == a.length && j == b.length -> 0
+                i < a.length -> 1
+                else -> -1
+            }
         }
     }
 }

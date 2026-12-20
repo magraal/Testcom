@@ -9,9 +9,10 @@ import java.util.Locale
  */
 object Ue1PackageParser {
 
-    private const val MAX_GENERATIONS = 128
+    private const val MAX_GENERATIONS = 512
     private const val MAX_STRING_CHARS = 16384
     private const val HEADER_PREVIEW_BYTES = 128
+    const val DEFAULT_MAX_TABLE_ENTRIES = 262_144
 
     fun verifyHeaderBytes(entry: VfsEntry, headerBytes: ByteArray): Ue1HeaderVerification {
         if (headerBytes.size < 8) {
@@ -43,7 +44,7 @@ object Ue1PackageParser {
     fun parseWithBestBackend(
         bytes: ByteArray,
         fileLabel: String,
-        maxTableEntries: Int = 2048
+        maxTableEntries: Int = DEFAULT_MAX_TABLE_ENTRIES
     ): Ue1PackageReport {
         if (NativeBridge.isLoaded) {
             val json = runCatching {
@@ -60,7 +61,7 @@ object Ue1PackageParser {
     fun parseBytes(
         bytes: ByteArray,
         fileLabel: String = "",
-        maxTableEntries: Int = 2048
+        maxTableEntries: Int = DEFAULT_MAX_TABLE_ENTRIES
     ): Ue1PackageReport {
         val previewHex = buildString {
             val count = minOf(bytes.size, HEADER_PREVIEW_BYTES)
@@ -126,7 +127,9 @@ object Ue1PackageParser {
             }
             guid = formatGuid(reader.readBytes(16))
             val genCount = reader.readI32()
-            if (genCount < 0 || genCount > MAX_GENERATIONS || reader.remaining < genCount * 8) {
+            if (genCount < 0 || genCount > MAX_GENERATIONS ||
+                genCount.toLong() * 8L > reader.remaining.toLong()
+            ) {
                 return Ue1PackageReport(
                     valid = false,
                     error = "Invalid or truncated generation table (count=$genCount).",
@@ -147,12 +150,33 @@ object Ue1PackageParser {
                 )
             }
         } else {
+            if (reader.remaining < 8) {
+                return failureReport(
+                    "Truncated heritage fields in pre-v68 UE1 header.",
+                    fileLabel, bytes.size, tag, tagHex, pkgVersion, licenseeVersion, pkgFlags, "Legacy (< v68)", previewHex
+                )
+            }
+            reader.readI32() // heritageCount
+            reader.readI32() // heritageOffset
             guid = "Legacy (< v68)"
+        }
+
+        if (nameCount < 0 || importCount < 0 || exportCount < 0) {
+            return failureReport(
+                "Negative table count in UE1 package header.",
+                fileLabel, bytes.size, tag, tagHex, pkgVersion, licenseeVersion, pkgFlags, guid, previewHex
+            )
         }
 
         // Name Table
         val names = mutableListOf<Ue1NameEntry>()
-        if (nameCount > 0 && nameOffset in 0 until bytes.size) {
+        if (nameCount > 0) {
+            if (nameOffset !in 0 until bytes.size) {
+                return failureReport(
+                    "Name table offset out of bounds ($nameOffset).",
+                    fileLabel, bytes.size, tag, tagHex, pkgVersion, licenseeVersion, pkgFlags, guid, previewHex
+                )
+            }
             reader.seek(nameOffset)
             val count = minOf(nameCount, maxTableEntries)
             for (i in 0 until count) {
@@ -174,7 +198,13 @@ object Ue1PackageParser {
 
         // Import Table
         val imports = mutableListOf<Ue1ImportEntry>()
-        if (importCount > 0 && importOffset in 0 until bytes.size) {
+        if (importCount > 0) {
+            if (importOffset !in 0 until bytes.size) {
+                return failureReport(
+                    "Import table offset out of bounds ($importOffset).",
+                    fileLabel, bytes.size, tag, tagHex, pkgVersion, licenseeVersion, pkgFlags, guid, previewHex
+                )
+            }
             reader.seek(importOffset)
             val count = minOf(importCount, maxTableEntries)
             for (i in 0 until count) {
@@ -207,7 +237,13 @@ object Ue1PackageParser {
 
         // Export Table
         val rawExports = mutableListOf<RawExport>()
-        if (exportCount > 0 && exportOffset in 0 until bytes.size) {
+        if (exportCount > 0) {
+            if (exportOffset !in 0 until bytes.size) {
+                return failureReport(
+                    "Export table offset out of bounds ($exportOffset).",
+                    fileLabel, bytes.size, tag, tagHex, pkgVersion, licenseeVersion, pkgFlags, guid, previewHex
+                )
+            }
             reader.seek(exportOffset)
             val count = minOf(exportCount, maxTableEntries)
             for (i in 0 until count) {

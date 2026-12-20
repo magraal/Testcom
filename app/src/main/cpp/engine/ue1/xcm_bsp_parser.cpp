@@ -25,13 +25,18 @@ constexpr std::uint32_t kPfTranslucent = 0x00000004U;
 constexpr std::uint32_t kPfTwoSided = 0x00000100U;
 constexpr std::uint32_t kPfUnlit = 0x00400000U;
 
-constexpr std::array<XcmModelProfile, 6> kProfiles = {{
-    {"UE1 v69 (Standard)",          false, false, false, true,  false},
-    {"UE1 v69 (TTrans Owner)",      true,  false, false, true,  false},
-    {"UE1 v69 (Leaf16)",            false, true,  false, true,  false},
-    {"UE1 v69 (TTrans + Leaf16)",   true,  true,  false, true,  false},
-    {"UE1 v69 (Int32 Refs)",        false, false, true,  true,  false},
-    {"UE1 v69 (No RenderBound)",    false, false, false, true,  true },
+constexpr std::array<XcmModelProfile, 11> kProfiles = {{
+    {"UE1 v69 (Standard)",             TransOwnerMode::None,   false, false, true,  false},
+    {"UE1 v69 (TTrans Suffix)",        TransOwnerMode::Suffix, false, false, true,  false},
+    {"UE1 v69 (TTrans Suffix+Leaf16)", TransOwnerMode::Suffix, true,  false, true,  false},
+    {"UE1 v69 (TTrans Owner)",         TransOwnerMode::Prefix, false, false, true,  false},
+    {"UE1 v69 (Leaf16)",               TransOwnerMode::None,   true,  false, true,  false},
+    {"UE1 v69 (TTrans + Leaf16)",      TransOwnerMode::Prefix, true,  false, true,  false},
+    {"UE1 v69 (Int32 Refs)",           TransOwnerMode::None,   false, true,  true,  false},
+    {"UE1 v69 (TTrans Suffix+Int32)",  TransOwnerMode::Suffix, false, true,  true,  false},
+    {"UE1 v69 (No RenderBound)",       TransOwnerMode::None,   false, false, true,  true },
+    {"UE1 v69 (No Surf Actor)",        TransOwnerMode::None,   false, false, false, false},
+    {"UE1 v69 (TTrans Suffix+NoAct)",  TransOwnerMode::Suffix, false, false, false, false},
 }};
 
 std::string to_lower_ascii(std::string_view sv) {
@@ -98,8 +103,8 @@ bool skip_has_stack(BinaryReader& reader, std::uint32_t obj_flags) noexcept {
     return true;
 }
 
-bool read_array_count(BinaryReader& reader, bool trans_owner, std::int32_t max_count, std::int32_t& out_count) noexcept {
-    if (trans_owner) {
+bool read_array_count(BinaryReader& reader, TransOwnerMode owner_mode, std::int32_t max_count, std::int32_t& out_count) noexcept {
+    if (owner_mode == TransOwnerMode::Prefix) {
         std::int32_t owner_ref = 0;
         if (!reader.read_compact_index(owner_ref)) {
             return false;
@@ -109,6 +114,14 @@ bool read_array_count(BinaryReader& reader, bool trans_owner, std::int32_t max_c
         return false;
     }
     return true;
+}
+
+bool skip_array_owner_suffix(BinaryReader& reader, TransOwnerMode owner_mode) noexcept {
+    if (owner_mode != TransOwnerMode::Suffix) {
+        return true;
+    }
+    std::int32_t owner_ref = 0;
+    return reader.read_compact_index(owner_ref);
 }
 
 std::string resolve_ue1_texture_key(const Ue1Package& pkg, std::int32_t tex_ref) {
@@ -327,7 +340,7 @@ bool XcmBspParser::try_decode_umodel_profile(
 
     // Vectors (FVector[])
     std::int32_t vec_count = 0;
-    if (!read_array_count(reader, profile.trans_array_owner, 250000, vec_count)) {
+    if (!read_array_count(reader, profile.trans_owner_mode, 250000, vec_count)) {
         out_error = "invalid Vectors count";
         return false;
     }
@@ -338,10 +351,14 @@ bool XcmBspParser::try_decode_umodel_profile(
             return false;
         }
     }
+    if (!skip_array_owner_suffix(reader, profile.trans_owner_mode)) {
+        out_error = "truncated Vectors owner suffix";
+        return false;
+    }
 
     // Points (FVector[])
     std::int32_t pt_count = 0;
-    if (!read_array_count(reader, profile.trans_array_owner, 250000, pt_count)) {
+    if (!read_array_count(reader, profile.trans_owner_mode, 250000, pt_count)) {
         out_error = "invalid Points count";
         return false;
     }
@@ -352,10 +369,14 @@ bool XcmBspParser::try_decode_umodel_profile(
             return false;
         }
     }
+    if (!skip_array_owner_suffix(reader, profile.trans_owner_mode)) {
+        out_error = "truncated Points owner suffix";
+        return false;
+    }
 
     // Nodes (FBspNode[])
     std::int32_t node_count = 0;
-    if (!read_array_count(reader, profile.trans_array_owner, 250000, node_count)) {
+    if (!read_array_count(reader, profile.trans_owner_mode, 250000, node_count)) {
         out_error = "invalid Nodes count";
         return false;
     }
@@ -401,10 +422,14 @@ bool XcmBspParser::try_decode_umodel_profile(
         }
         n.num_vertices = num_verts;
     }
+    if (!skip_array_owner_suffix(reader, profile.trans_owner_mode)) {
+        out_error = "truncated Nodes owner suffix";
+        return false;
+    }
 
     // Surfs (FBspSurf[])
     std::int32_t surf_count = 0;
-    if (!read_array_count(reader, profile.trans_array_owner, 150000, surf_count)) {
+    if (!read_array_count(reader, profile.trans_owner_mode, 150000, surf_count)) {
         out_error = "invalid Surfs count";
         return false;
     }
@@ -429,10 +454,14 @@ bool XcmBspParser::try_decode_umodel_profile(
             return false;
         }
     }
+    if (!skip_array_owner_suffix(reader, profile.trans_owner_mode)) {
+        out_error = "truncated Surfs owner suffix";
+        return false;
+    }
 
     // Verts (FVert[])
     std::int32_t vert_count = 0;
-    if (!read_array_count(reader, profile.trans_array_owner, 600000, vert_count)) {
+    if (!read_array_count(reader, profile.trans_owner_mode, 600000, vert_count)) {
         out_error = "invalid Verts count";
         return false;
     }
@@ -444,6 +473,10 @@ bool XcmBspParser::try_decode_umodel_profile(
             out_error = "truncated FVert";
             return false;
         }
+    }
+    if (!skip_array_owner_suffix(reader, profile.trans_owner_mode)) {
+        out_error = "truncated Verts owner suffix";
+        return false;
     }
 
     // Structural validation & triangle emission
@@ -622,21 +655,31 @@ bool XcmBspParser::extract_umodel_multi_profile(
                 diag << "[" << profile.name << ": " << p_err << "] ";
             }
         }
-        if (best_score > 0.0) {
+        if (best_score >= 95.0 && to_lower_ascii(exp->object_name) == "mylevel") {
             return true;
         }
 
-        // Append raw post-property hex diagnostic for reverse engineering custom UE1 builds
-        BinaryReader probe(slice);
-        skip_has_stack(probe, exp->object_flags);
-        std::unordered_map<std::string, TaggedProperty> props;
-        const bool props_ok = parse_tagged_properties(probe, pkg, props);
-        const std::size_t after_props = probe.position();
-        diag << "Export='" << exp->object_name << "' class='" << exp->class_label
-             << "' off=" << exp->serial_offset << " sz=" << exp->serial_size
-             << " propsOk=" << (props_ok ? "true" : "false")
-             << " hex@" << after_props << "="
-             << hex_preview(slice.subspan(std::min(after_props, slice.size())), 32) << "; ";
+        if (best_score < 0.0) {
+            // Append raw post-property hex diagnostic for reverse engineering custom UE1 builds
+            BinaryReader probe(slice);
+            skip_has_stack(probe, exp->object_flags);
+            std::unordered_map<std::string, TaggedProperty> props;
+            const bool props_ok = parse_tagged_properties(probe, pkg, props);
+            const std::size_t after_props = probe.position();
+            diag << "ver=" << pkg.header().package_version
+                 << " lic=" << pkg.header().licensee_version
+                 << " tables(n=" << pkg.names().size() << ",i=" << pkg.imports().size()
+                 << ",e=" << pkg.exports().size() << ") "
+                 << "Export='" << exp->object_name << "' class='" << exp->class_label
+                 << "' off=" << exp->serial_offset << " sz=" << exp->serial_size
+                 << " propsOk=" << (props_ok ? "true" : "false")
+                 << " hex@" << after_props << "="
+                 << hex_preview(slice.subspan(std::min(after_props, slice.size())), 32) << "; ";
+        }
+    }
+
+    if (best_score > 0.0) {
+        return true;
     }
 
     out_diagnostics = diag.str();
@@ -663,10 +706,13 @@ bool XcmBspParser::extract_ue1_polys(
         return false;
     }
 
-    for (bool trans_owner : {false, true}) {
+    for (TransOwnerMode owner_mode : {TransOwnerMode::None, TransOwnerMode::Suffix, TransOwnerMode::Prefix}) {
         BspScene attempt{};
         attempt.map_label = pkg.file_label();
-        attempt.format_label = trans_owner ? "UE1 Polys Brush (TTrans)" : format_name(XcmFormat::Ue1PolysBrush);
+        attempt.format_label = (owner_mode == TransOwnerMode::None)
+                                   ? format_name(XcmFormat::Ue1PolysBrush)
+                                   : (owner_mode == TransOwnerMode::Suffix ? "UE1 Polys Brush (TTrans Suffix)"
+                                                                           : "UE1 Polys Brush (TTrans)");
 
         std::unordered_map<std::string, std::size_t> batch_index;
         Vec3f bmin{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
@@ -677,7 +723,7 @@ bool XcmBspParser::extract_ue1_polys(
         for (const auto* exp : poly_exports) {
             const std::size_t start = static_cast<std::size_t>(exp->serial_offset);
             const std::size_t size = static_cast<std::size_t>(exp->serial_size);
-            if (start >= raw_bytes.size() || start + size > raw_bytes.size()) continue;
+            if (start >= raw_bytes.size() || size > raw_bytes.size() - start) continue;
 
             BinaryReader reader(raw_bytes.subspan(start, size));
             if (!skip_has_stack(reader, exp->object_flags)) continue;
@@ -685,7 +731,7 @@ bool XcmBspParser::extract_ue1_polys(
             std::unordered_map<std::string, TaggedProperty> props;
             if (!parse_tagged_properties(reader, pkg, props)) continue;
 
-            if (trans_owner) {
+            if (owner_mode == TransOwnerMode::Prefix) {
                 std::int32_t owner_ref = 0;
                 if (!reader.read_compact_index(owner_ref)) continue;
             }
@@ -693,6 +739,10 @@ bool XcmBspParser::extract_ue1_polys(
             if (!reader.read_i32(num_polys) || !reader.read_i32(max_polys) ||
                 num_polys <= 0 || num_polys > 200000) {
                 continue;
+            }
+            if (owner_mode == TransOwnerMode::Suffix) {
+                std::int32_t owner_ref = 0;
+                if (!reader.read_compact_index(owner_ref)) continue;
             }
 
             for (std::int32_t p = 0; p < num_polys; ++p) {
@@ -815,6 +865,17 @@ bool XcmBspParser::parse_xcm1_standalone(
         !read_vec3(r, hdr_min) || !read_vec3(r, hdr_max)) {
         out_error = "Truncated XCM1 BSP header.";
         return false;
+    }
+
+    if (version == 0 || version > 16) {
+        out_error = "Unsupported XCM1 header version: " + std::to_string(version);
+        return false;
+    }
+    if (version >= 2 && r.remaining() >= 8) {
+        // Optional v2 extended header fields (map index + reserved flags)
+        std::uint32_t ext_map_index = 0, ext_flags = 0;
+        r.read_u32(ext_map_index);
+        r.read_u32(ext_flags);
     }
 
     if (material_count > 16384 || vertex_count > 500000 || polygon_count > 500000) {

@@ -10,7 +10,9 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace enforcer {
@@ -98,9 +100,16 @@ private:
     static std::array<float, 3> deterministic_color(const std::string& key) noexcept;
 
     void build_scene_buffers();
+    void create_default_texture() noexcept;
+    bool upload_texture_safe(const Ue1DecodedTexture* tex, std::string_view map_label) noexcept;
+    void log_texture_warning_throttled(std::string_view map_label,
+                                       std::size_t batch_index,
+                                       std::string_view texture_key,
+                                       const char* reason) noexcept;
     void release_bsp_resources() noexcept;
     void release_gl_resources() noexcept;
-    void process_pending_scene_locked();
+    void process_pending_scene();
+    void pump_texture_upload_queue() noexcept;
     void apply_frame_camera_locked(const Vec3f& center, float radius) noexcept;
 
     GLuint line_program_ = 0;
@@ -128,6 +137,13 @@ private:
 
     std::vector<GpuBspBatch> gpu_batches_;
     std::unordered_map<std::string, GpuTexture> gpu_textures_;
+    std::vector<Ue1DecodedTexture> texture_upload_queue_;
+    std::size_t texture_upload_cursor_ = 0;
+    std::unordered_set<std::string> failed_texture_keys_;
+    std::unordered_set<std::string> warned_texture_keys_;
+    int texture_warn_count_ = 0;
+    std::string active_map_gl_;
+    GLuint default_tex_id_ = 0;
     bool has_loaded_bsp_ = false;
     Vec3f active_bounds_center_{};
     float active_bounds_radius_ = 10.0f;

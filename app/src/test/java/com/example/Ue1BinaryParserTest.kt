@@ -764,6 +764,290 @@ class Ue1BinaryParserTest {
         assertTrue("Expected hex@ dump in error: ${res.error}", res.error.contains("hex@"))
     }
 
+    @Test
+    fun rejectsMalformedTextureAndPaletteExportsSafely() {
+        val pkg = com.example.engine.Ue1PackageReport(
+            valid = true,
+            fileLabel = "CorruptTex.utx",
+            packageVersion = 69,
+            names = listOf(com.example.engine.Ue1NameEntry(0, "None", 0u))
+        )
+        // Integer-overflowing offset + size must return null cleanly without throwing
+        val overflowExp = com.example.engine.Ue1ExportEntry(
+            index = 0,
+            classLabel = "Texture",
+            superRef = 0,
+            packageRef = 0,
+            objectName = "OverflowTex",
+            objectFlags = 0u,
+            serialSize = Int.MAX_VALUE,
+            serialOffset = 16
+        )
+        val tinyBytes = ByteArray(32)
+        assertNull(com.example.engine.Ue1TextureDecoder.decodeP8Texture(tinyBytes, pkg, overflowExp, emptyMap()))
+        assertNull(com.example.engine.Ue1TextureDecoder.decodePalette(tinyBytes, pkg, overflowExp))
+
+        // Valid properties + mip0 with zero dimensions or truncated pixels must return null cleanly
+        val badMip = ByteArrayBuilder().apply {
+            writeCompactIndex(0) // "None"
+            writeCompactIndex(1) // mipCount = 1
+            writeU32(0u)         // lazyOffset (v69 >= 63)
+            writeCompactIndex(4) // dataLen = 4 bytes
+            writeBytes(byteArrayOf(1, 2, 3, 4))
+            writeI32(4)          // width = 4
+            writeI32(4)          // height = 4 -> requires 16 bytes, only 4 present!
+            writeU8(2); writeU8(2)
+        }.toByteArray()
+        val truncMipExp = overflowExp.copy(objectName = "TruncMipTex", serialOffset = 0, serialSize = badMip.size)
+        assertNull(com.example.engine.Ue1TextureDecoder.decodeP8Texture(badMip, pkg, truncMipExp, emptyMap()))
+
+        val zeroDimMip = ByteArrayBuilder().apply {
+            writeCompactIndex(0) // "None"
+            writeCompactIndex(1) // mipCount = 1
+            writeU32(0u)
+            writeCompactIndex(0) // empty pixel buffer
+            writeI32(0)          // width = 0
+            writeI32(0)          // height = 0
+            writeU8(0); writeU8(0)
+        }.toByteArray()
+        val zeroDimExp = overflowExp.copy(objectName = "ZeroDimTex", serialOffset = 0, serialSize = zeroDimMip.size)
+        assertNull(com.example.engine.Ue1TextureDecoder.decodeP8Texture(zeroDimMip, pkg, zeroDimExp, emptyMap()))
+    }
+
+    private fun buildSyntheticUModelPayload(
+        transOwnerMode: Int = 0, // 0 = none, 1 = prefix, 2 = suffix
+        leafI16: Boolean = false,
+        int32Indices: Boolean = false,
+        hasSurfActor: Boolean = true,
+        omitRenderBound: Boolean = false
+    ): ByteArray = ByteArrayBuilder().apply {
+        fun writeIdx(v: Int) {
+            if (int32Indices) writeI32(v) else writeCompactIndex(v)
+        }
+        fun writeArr(count: Int, writeItems: () -> Unit) {
+            if (transOwnerMode == 1) writeCompactIndex(1)
+            writeCompactIndex(count)
+            writeItems()
+            if (transOwnerMode == 2) writeCompactIndex(1)
+        }
+
+        writeCompactIndex(0) // "None" tagged properties terminator
+        // UPrimitive BoundingBox (25 B) + BoundingSphere (16 B)
+        writeF32(0f); writeF32(0f); writeF32(0f)
+        writeF32(128f); writeF32(128f); writeF32(128f)
+        writeU8(1)
+        writeF32(64f); writeF32(64f); writeF32(64f); writeF32(128f)
+
+        writeArr(3) {
+            writeF32(0f); writeF32(0f); writeF32(1f)
+            writeF32(1f); writeF32(0f); writeF32(0f)
+            writeF32(0f); writeF32(1f); writeF32(0f)
+        }
+        writeArr(4) {
+            writeF32(0f); writeF32(0f); writeF32(64f)
+            writeF32(128f); writeF32(0f); writeF32(64f)
+            writeF32(128f); writeF32(128f); writeF32(64f)
+            writeF32(0f); writeF32(128f); writeF32(64f)
+        }
+        writeArr(1) {
+            writeF32(0f); writeF32(0f); writeF32(1f); writeF32(64f)
+            writeU32(1u); writeU32(0u)
+            writeU8(0)
+            writeIdx(0) // iVertPool
+            writeIdx(0) // iSurf
+            writeIdx(-1); writeIdx(-1); writeIdx(-1)
+            writeIdx(-1) // iCollisionBound
+            if (!omitRenderBound) writeIdx(-1) // iRenderBound
+            writeU8(0); writeU8(0)
+            writeU8(4)
+            if (leafI16) {
+                writeI16(-1); writeI16(-1)
+            } else {
+                writeI32(-1); writeI32(-1)
+            }
+        }
+        writeArr(1) {
+            writeIdx(-2) // Urban.Floor01
+            writeU32(0u)
+            writeIdx(0); writeIdx(0); writeIdx(1); writeIdx(2)
+            writeIdx(-1); writeIdx(-1)
+            writeI16(0); writeI16(0)
+            if (hasSurfActor) writeIdx(0)
+        }
+        writeArr(4) {
+            for (pIdx in 0 until 4) {
+                writeIdx(pIdx)
+                writeIdx(-1)
+            }
+        }
+    }.toByteArray()
+
+    private fun buildSyntheticUModelPackageWithExports(
+        totalExports: Int,
+        modelExportIndex: Int,
+        payload: ByteArray
+    ): ByteArray {
+        val names = ArrayList<String>(totalExports.coerceAtLeast(10))
+        names += listOf("None", "Core", "Class", "Package", "Engine", "Texture", "Model", "Urban", "Floor01", "MyLevel")
+        for (i in names.size until totalExports) {
+            names += "Obj$i"
+        }
+        val nameTable = ByteArrayBuilder().apply {
+            for (n in names) {
+                writeFStringV69(n)
+                writeU32(0x00070010u)
+            }
+        }.toByteArray()
+
+        val importTable = ByteArrayBuilder().apply {
+            writeCompactIndex(1); writeCompactIndex(3); writeI32(0); writeCompactIndex(7) // -1 Urban
+            writeCompactIndex(4); writeCompactIndex(5); writeI32(-1); writeCompactIndex(8) // -2 Floor01
+            writeCompactIndex(1); writeCompactIndex(2); writeI32(0); writeCompactIndex(6) // -3 Model
+        }.toByteArray()
+
+        val nameOffset = 64
+        val importOffset = nameOffset + nameTable.size
+        val exportOffset = importOffset + importTable.size
+
+        fun buildExports(modelSerialOffset: Int): ByteArray = ByteArrayBuilder().apply {
+            for (i in 0 until totalExports) {
+                val isModel = i == modelExportIndex
+                writeCompactIndex(if (isModel) -3 else -2) // classRef
+                writeCompactIndex(0) // superRef
+                writeI32(0)          // packageRef
+                writeCompactIndex(if (isModel) 9 else i) // objectName
+                writeU32(0u)
+                writeCompactIndex(if (isModel) payload.size else 0)
+                if (isModel) writeCompactIndex(modelSerialOffset)
+            }
+        }.toByteArray()
+
+        val placeholderExports = buildExports(0)
+        var serialOffset = exportOffset + placeholderExports.size
+        var exportTable = buildExports(serialOffset)
+        if (exportTable.size != placeholderExports.size) {
+            // Re-run once compact index byte width stabilizes
+            serialOffset = exportOffset + exportTable.size
+            exportTable = buildExports(serialOffset)
+        }
+        serialOffset = exportOffset + exportTable.size
+        exportTable = buildExports(serialOffset)
+
+        return ByteArrayBuilder().apply {
+            writeU32(UE1_PACKAGE_MAGIC)
+            writeI16(69)
+            writeI16(0)
+            writeU32(0u)
+            writeI32(names.size)
+            writeI32(nameOffset)
+            writeI32(totalExports)
+            writeI32(exportOffset)
+            writeI32(3)
+            writeI32(importOffset)
+            repeat(16) { writeU8(0x10 + (it and 0x0F)) }
+            writeI32(1)
+            writeI32(totalExports)
+            writeI32(names.size)
+            writeBytes(nameTable)
+            writeBytes(importTable)
+            writeBytes(exportTable)
+            writeBytes(payload)
+        }.toByteArray()
+    }
+
+    private fun buildSyntheticXcm1V2(mapIndex: Int): ByteArray = ByteArrayBuilder().apply {
+        writeU32(com.example.engine.XcmBspParser.XCM1_MAGIC)
+        writeU32(2u) // v2 header
+        writeU32(com.example.engine.XcmBspParser.XCM_FLAG_UE_Z_UP)
+        writeU32(1u) // materials
+        writeU32(4u) // verts
+        writeU32(1u) // polys
+        // bounds min/max
+        writeF32(0f); writeF32(0f); writeF32(0f)
+        writeF32(128f); writeF32(128f); writeF32(64f)
+        // v2 extension (8 bytes)
+        writeU32(mapIndex.toUInt())
+        writeU32(0u)
+        // material 0
+        val mat = "Urban.Wall01".toByteArray(Charsets.UTF_8)
+        writeU8(mat.size); writeU8(0) // u16 length
+        writeBytes(mat)
+        writeU32(0u)
+        writeF32(1f); writeF32(1f); writeF32(1f)
+        // 4 vertices (32 bytes each)
+        val pts = listOf(Triple(0f, 0f, 64f), Triple(128f, 0f, 64f), Triple(128f, 128f, 64f), Triple(0f, 128f, 64f))
+        pts.forEachIndexed { idx, (x, y, z) ->
+            writeF32(x); writeF32(y); writeF32(z)
+            writeF32(0f); writeF32(0f); writeF32(1f)
+            writeF32(if (idx == 1 || idx == 2) 1f else 0f)
+            writeF32(if (idx == 2 || idx == 3) 1f else 0f)
+        }
+        // 1 quad polygon
+        writeU32(0u) // material idx
+        writeU32(0u) // poly flags
+        writeU8(4); writeU8(0) // 4 indices
+        writeU32(0u); writeU32(1u); writeU32(2u); writeU32(3u)
+    }.toByteArray()
+
+    @Test
+    fun decodesSequentialXcmMaps00Through40AcrossProfilesAndVfs() {
+        val tempDir = java.io.File.createTempFile("enforcer_maps_", "").apply {
+            delete()
+            mkdirs()
+        }
+        try {
+            val mapsDir = java.io.File(tempDir, "Maps").apply { mkdirs() }
+            // Write maps 40 down to 00 so directory traversal order is deliberately unsorted
+            for (idx in 40 downTo 0) {
+                val label = "Maps/map%02d.xcm".format(idx)
+                val bytes = when (idx % 5) {
+                    0 -> buildSyntheticUModelPackageWithExports(1, 0, buildSyntheticUModelPayload(transOwnerMode = 2))
+                    1 -> buildSyntheticUModelPackageWithExports(1, 0, buildSyntheticUModelPayload(transOwnerMode = 2, leafI16 = true))
+                    2 -> buildSyntheticUModelPackageWithExports(1, 0, buildSyntheticUModelPayload(hasSurfActor = false))
+                    3 -> buildSyntheticUModelPackageWithExports(1, 0, buildSyntheticUModelPayload(transOwnerMode = 2, int32Indices = true))
+                    else -> buildSyntheticXcm1V2(idx)
+                }
+                val res = com.example.engine.XcmBspParser.parseBytes(bytes, label)
+                assertTrue("Map $label failed: ${res.error}", res.ok)
+                val scene = checkNotNull(res.scene)
+                assertEquals("Unexpected triangle count for $label", 2, scene.triangleCount)
+                assertEquals("Unexpected vertex count for $label", 6, scene.vertexCount)
+                java.io.File(mapsDir, "map%02d.xcm".format(idx)).writeBytes(bytes)
+            }
+
+            val vfs = com.example.engine.Ue1Vfs()
+            vfs.mount(tempDir)
+            val ordered = vfs.listMaps()
+            assertEquals(41, ordered.size)
+            for (idx in 0..40) {
+                assertEquals("maps/map%02d.xcm".format(idx), ordered[idx].virtualPath)
+            }
+            assertEquals("maps/map07.xcm", vfs.resolveMap("07")?.virtualPath)
+            assertEquals("maps/map07.xcm", vfs.resolveMap("7")?.virtualPath)
+            assertEquals("maps/map40.xcm", vfs.resolveMap("40")?.virtualPath)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun parsesLargeUe1PackageBeyond2048Exports() {
+        val totalExports = 2200
+        val modelIndex = 2150
+        val payload = buildSyntheticUModelPayload(transOwnerMode = 2)
+        val pkgBytes = buildSyntheticUModelPackageWithExports(totalExports, modelIndex, payload)
+
+        val pkg = com.example.engine.Ue1PackageParser.parseBytes(pkgBytes, "Maps/map40.xcm")
+        assertTrue("Expected valid large UE1 package: ${pkg.error}", pkg.valid)
+        assertEquals(totalExports, pkg.exports.size)
+        assertEquals("MyLevel", pkg.exports[modelIndex].objectName)
+
+        val res = com.example.engine.XcmBspParser.parseBytes(pkgBytes, "Maps/map40.xcm")
+        assertTrue("Expected MyLevel past index 2048 to decode: ${res.error}", res.ok)
+        assertEquals("UE1 v69 (TTrans Suffix)", res.profileName)
+        assertEquals(2, res.scene!!.triangleCount)
+    }
+
     private class ByteArrayBuilder {
         private val stream = java.io.ByteArrayOutputStream()
         val size: Int get() = stream.size()

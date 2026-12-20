@@ -194,6 +194,60 @@ std::optional<VfsEntry> Ue1Vfs::resolve_package(std::string_view package_name) c
     return std::nullopt;
 }
 
+namespace {
+bool is_ascii_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+bool is_all_digits(std::string_view s) {
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (!is_ascii_digit(c)) return false;
+    }
+    return true;
+}
+
+int natural_compare(std::string_view a, std::string_view b) {
+    std::size_t i = 0;
+    std::size_t j = 0;
+    while (i < a.size() && j < b.size()) {
+        if (is_ascii_digit(a[i]) && is_ascii_digit(b[j])) {
+            const std::size_t i_start = i;
+            const std::size_t j_start = j;
+            while (i < a.size() && is_ascii_digit(a[i])) ++i;
+            while (j < b.size() && is_ascii_digit(b[j])) ++j;
+
+            std::size_t ai = i_start;
+            std::size_t bj = j_start;
+            while (ai < i && a[ai] == '0') ++ai;
+            while (bj < j && b[bj] == '0') ++bj;
+
+            const std::size_t a_len = i - ai;
+            const std::size_t b_len = j - bj;
+            if (a_len != b_len) return a_len < b_len ? -1 : 1;
+            for (std::size_t k = 0; k < a_len; ++k) {
+                if (a[ai + k] != b[bj + k]) return a[ai + k] < b[bj + k] ? -1 : 1;
+            }
+            const std::size_t a_raw = i - i_start;
+            const std::size_t b_raw = j - j_start;
+            if (a_raw != b_raw) return a_raw < b_raw ? -1 : 1;
+        } else {
+            const char raw_a = a[i];
+            const char raw_b = b[j];
+            const unsigned char ca = static_cast<unsigned char>(
+                (raw_a >= 'A' && raw_a <= 'Z') ? (raw_a - 'A' + 'a') : raw_a);
+            const unsigned char cb = static_cast<unsigned char>(
+                (raw_b >= 'A' && raw_b <= 'Z') ? (raw_b - 'A' + 'a') : raw_b);
+            if (ca != cb) return ca < cb ? -1 : 1;
+            ++i;
+            ++j;
+        }
+    }
+    if (i == a.size() && j == b.size()) return 0;
+    return i < a.size() ? 1 : -1;
+}
+} // namespace
+
 std::optional<VfsEntry> Ue1Vfs::resolve_map(std::string_view map_name) const {
     if (auto exact = resolve(map_name)) {
         return exact;
@@ -207,12 +261,27 @@ std::optional<VfsEntry> Ue1Vfs::resolve_map(std::string_view map_name) const {
         return std::nullopt;
     }
 
-    const std::array<std::string, 4> candidates = {
+    std::vector<std::string> candidates = {
         "maps/" + stem + ".xcm",
         stem + ".xcm",
         "maps/" + stem + ".unr",
         stem + ".unr"
     };
+    if (is_all_digits(stem)) {
+        std::vector<std::string> stems;
+        if (stem.size() == 1) stems.push_back("0" + stem);
+        stems.push_back(stem);
+        for (const auto& s : stems) {
+            candidates.push_back("maps/map" + s + ".xcm");
+            candidates.push_back("map" + s + ".xcm");
+            candidates.push_back("maps/level" + s + ".xcm");
+            candidates.push_back("level" + s + ".xcm");
+            candidates.push_back("maps/map" + s + ".unr");
+            candidates.push_back("map" + s + ".unr");
+            candidates.push_back("maps/level" + s + ".unr");
+            candidates.push_back("level" + s + ".unr");
+        }
+    }
     for (const auto& candidate : candidates) {
         if (auto found = resolve(candidate)) {
             return found;
@@ -234,7 +303,7 @@ std::vector<VfsEntry> Ue1Vfs::list_maps() const {
         const int a_prio = a.extension == ".xcm" ? 0 : 1;
         const int b_prio = b.extension == ".xcm" ? 0 : 1;
         if (a_prio != b_prio) return a_prio < b_prio;
-        return a.virtual_path < b.virtual_path;
+        return natural_compare(a.virtual_path, b.virtual_path) < 0;
     });
     return out;
 }

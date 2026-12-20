@@ -70,7 +70,7 @@ class Ue1Package final {
 public:
     bool parse(std::span<const std::uint8_t> raw_bytes,
                std::string_view file_label = "",
-               std::size_t max_table_entries = 2048);
+               std::size_t max_table_entries = 262144);
 
     [[nodiscard]] bool is_valid() const noexcept { return valid_; }
     [[nodiscard]] const std::string& error() const noexcept { return error_; }

@@ -1,9 +1,11 @@
 #include "engine/ue1/ue1_texture.hpp"
 
 #include "engine/common/binary_reader.hpp"
+#include "engine/common/log.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <unordered_map>
 
 namespace enforcer {
@@ -12,6 +14,15 @@ namespace {
 
 constexpr std::uint8_t kTexFormatP8 = 0;
 constexpr std::uint32_t kPfMasked = 0x00000002U;
+constexpr std::int32_t kMaxTexDim = 2048;
+constexpr int kMaxDecodeWarnPerPkg = 16;
+
+bool is_valid_slice(std::size_t total_size, std::int32_t offset, std::int32_t size) noexcept {
+    if (offset < 0 || size <= 0) return false;
+    const std::size_t start = static_cast<std::size_t>(offset);
+    const std::size_t len = static_cast<std::size_t>(size);
+    return start < total_size && len <= (total_size - start);
+}
 
 std::string to_lower_ascii(std::string_view sv) {
     std::string out;
@@ -143,10 +154,9 @@ bool decode_ue1_palette(
     const Ue1ExportEntry& exp,
     Ue1Palette& out_palette
 ) {
-    if (exp.serial_size <= 0 || exp.serial_offset < 0) return false;
+    if (!is_valid_slice(raw_bytes.size(), exp.serial_offset, exp.serial_size)) return false;
     const std::size_t start = static_cast<std::size_t>(exp.serial_offset);
     const std::size_t size = static_cast<std::size_t>(exp.serial_size);
-    if (start >= raw_bytes.size() || start + size > raw_bytes.size()) return false;
 
     BinaryReader reader(raw_bytes.subspan(start, size));
     if (!skip_tagged_props_and_extract_texture_meta(reader, pkg, nullptr)) {
@@ -157,12 +167,17 @@ bool decode_ue1_palette(
     if (!reader.read_compact_index(color_count) || color_count <= 0 || color_count > 1024) {
         return false;
     }
+    const std::size_t needed_bytes = static_cast<std::size_t>(color_count) * 4U;
+    if (reader.remaining() < needed_bytes) {
+        return false;
+    }
 
     out_palette.name = exp.object_name;
     out_palette.colors.resize(static_cast<std::size_t>(color_count));
     for (auto& c : out_palette.colors) {
         if (!reader.read_u8(c.r) || !reader.read_u8(c.g) ||
             !reader.read_u8(c.b) || !reader.read_u8(c.a)) {
+            out_palette.colors.clear();
             return false;
         }
     }
@@ -177,16 +192,12 @@ bool decode_ue1_p8_texture(
     Ue1DecodedTexture& out_texture,
     std::string& out_error
 ) {
-    if (exp.serial_size <= 0 || exp.serial_offset < 0) {
-        out_error = "Empty UTexture export.";
+    if (!is_valid_slice(raw_bytes.size(), exp.serial_offset, exp.serial_size)) {
+        out_error = "Empty or out-of-bounds UTexture export.";
         return false;
     }
     const std::size_t start = static_cast<std::size_t>(exp.serial_offset);
     const std::size_t size = static_cast<std::size_t>(exp.serial_size);
-    if (start >= raw_bytes.size() || start + size > raw_bytes.size()) {
-        out_error = "UTexture slice out of bounds.";
-        return false;
-    }
 
     BinaryReader reader(raw_bytes.subspan(start, size));
     TextureTagMeta meta{};
@@ -242,13 +253,23 @@ bool decode_ue1_p8_texture(
         }
     }
 
-    if (width <= 0 || height <= 0 || width > 2048 || height > 2048) {
+    if (width <= 0 || height <= 0 || width > kMaxTexDim || height > kMaxTexDim) {
         out_error = "Unsupported texture dimensions.";
         return false;
     }
-    const std::size_t pixel_count = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
-    if (indices.size() < pixel_count) {
-        out_error = "Mip0 pixel buffer smaller than width*height.";
+    const std::size_t w_sz = static_cast<std::size_t>(width);
+    const std::size_t h_sz = static_cast<std::size_t>(height);
+    if (w_sz > std::numeric_limits<std::size_t>::max() / h_sz) {
+        out_error = "Texture dimensions overflow.";
+        return false;
+    }
+    const std::size_t pixel_count = w_sz * h_sz;
+    if (pixel_count > std::numeric_limits<std::size_t>::max() / 4U) {
+        out_error = "RGBA buffer size overflow.";
+        return false;
+    }
+    if (indices.empty() || indices.size() < pixel_count) {
+        out_error = "Mip0 pixel buffer missing or smaller than width*height.";
         return false;
     }
 
@@ -272,7 +293,7 @@ bool decode_ue1_p8_texture(
 
     for (std::size_t i = 0; i < pixel_count; ++i) {
         const std::uint8_t idx = indices[i];
-        RgbaColor c{idx, idx, idx, 255};
+        RgbaColor c{idx, idx, idx, static_cast<std::uint8_t>((masked && idx == 0) ? 0 : 255)};
         if (pal && idx < pal->colors.size()) {
             c = pal->colors[idx];
             c.a = (masked && idx == 0) ? 0 : 255;
@@ -303,15 +324,28 @@ std::vector<Ue1DecodedTexture> decode_all_p8_textures(
     }
 
     std::vector<Ue1DecodedTexture> decoded;
-    for (const auto& exp : pkg.exports()) {
+    int warn_count = 0;
+    for (std::size_t i = 0; i < pkg.exports().size(); ++i) {
+        const auto& exp = pkg.exports()[i];
         if (exp.class_label == "Texture") {
             Ue1DecodedTexture tex;
             std::string err;
             if (decode_ue1_p8_texture(raw_bytes, pkg, exp, palettes, tex, err)) {
                 tex.key = to_lower_ascii(std::string(package_prefix) + "." + exp.object_name);
                 decoded.push_back(std::move(tex));
+            } else if (warn_count < kMaxDecodeWarnPerPkg) {
+                ++warn_count;
+                ENF_LOGW("Texture decode skipped: pkg='%s' tex='%s' export=%zu reason='%s'",
+                         std::string(package_prefix).c_str(),
+                         exp.object_name.c_str(),
+                         i,
+                         err.c_str());
             }
         }
+    }
+    if (warn_count >= kMaxDecodeWarnPerPkg) {
+        ENF_LOGW("Texture decode warnings throttled for pkg='%s' (limit=%d)",
+                 std::string(package_prefix).c_str(), kMaxDecodeWarnPerPkg);
     }
     return decoded;
 }

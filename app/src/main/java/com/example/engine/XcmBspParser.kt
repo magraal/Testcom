@@ -22,9 +22,11 @@ object XcmBspParser {
     private const val RF_HAS_STACK = 0x02000000u
     internal const val PF_UNLIT = 0x00400000u
 
+    private enum class TransOwnerMode { NONE, PREFIX, SUFFIX }
+
     private data class XcmModelProfile(
         val name: String,
-        val transArrayOwner: Boolean = false,
+        val transOwnerMode: TransOwnerMode = TransOwnerMode.NONE,
         val leafI16: Boolean = false,
         val int32Indices: Boolean = false,
         val hasSurfActor: Boolean = true,
@@ -33,11 +35,16 @@ object XcmBspParser {
 
     private val PROFILES = listOf(
         XcmModelProfile(name = "UE1 v69 (Standard)"),
-        XcmModelProfile(name = "UE1 v69 (TTrans Owner)", transArrayOwner = true),
+        XcmModelProfile(name = "UE1 v69 (TTrans Suffix)", transOwnerMode = TransOwnerMode.SUFFIX),
+        XcmModelProfile(name = "UE1 v69 (TTrans Suffix+Leaf16)", transOwnerMode = TransOwnerMode.SUFFIX, leafI16 = true),
+        XcmModelProfile(name = "UE1 v69 (TTrans Owner)", transOwnerMode = TransOwnerMode.PREFIX),
         XcmModelProfile(name = "UE1 v69 (Leaf16)", leafI16 = true),
-        XcmModelProfile(name = "UE1 v69 (TTrans + Leaf16)", transArrayOwner = true, leafI16 = true),
+        XcmModelProfile(name = "UE1 v69 (TTrans + Leaf16)", transOwnerMode = TransOwnerMode.PREFIX, leafI16 = true),
         XcmModelProfile(name = "UE1 v69 (Int32 Refs)", int32Indices = true),
-        XcmModelProfile(name = "UE1 v69 (No RenderBound)", omitRenderBound = true)
+        XcmModelProfile(name = "UE1 v69 (TTrans Suffix+Int32)", transOwnerMode = TransOwnerMode.SUFFIX, int32Indices = true),
+        XcmModelProfile(name = "UE1 v69 (No RenderBound)", omitRenderBound = true),
+        XcmModelProfile(name = "UE1 v69 (No Surf Actor)", hasSurfActor = false),
+        XcmModelProfile(name = "UE1 v69 (TTrans Suffix+NoAct)", transOwnerMode = TransOwnerMode.SUFFIX, hasSurfActor = false)
     )
 
     private data class RawNode(
@@ -104,7 +111,8 @@ object XcmBspParser {
         val diagHex = hexPreview(bytes, 32)
 
         if (fmt == XcmFormat.UE1_PACKAGE_BSP) {
-            val pkg = Ue1PackageParser.parseWithBestBackend(bytes, mapLabel)
+            // Parse full package tables directly so large maps (00-40) are never capped by the 512-entry JSON preview limit.
+            val pkg = Ue1PackageParser.parseBytes(bytes, mapLabel)
             if (!pkg.valid) {
                 return XcmParseResult(
                     format = fmt,
@@ -284,7 +292,7 @@ object XcmBspParser {
                 }
             }
 
-            if (bestScene != null && bestScore > 0.0) {
+            if (bestScene != null && bestScore >= 95.0 && exp.objectName.equals("MyLevel", ignoreCase = true)) {
                 return MultiProfileResult(
                     scene = bestScene,
                     profileName = bestProfile,
@@ -292,16 +300,28 @@ object XcmBspParser {
                 )
             }
 
-            // Append raw post-property hex diagnostic for reverse engineering custom UE1 builds
-            val probe = Ue1PackageParser.LittleEndianReader(slice)
-            skipHasStack(probe, exp.objectFlags)
-            val propsOk = Ue1BspParser.parseTaggedProperties(probe, pkg) != null
-            val afterProps = (slice.size - probe.remaining).coerceIn(0, slice.size)
-            val tailHex = hexPreview(slice.copyOfRange(afterProps, slice.size), 32)
-            diag.append(
-                "Export='${exp.objectName}' class='${exp.classLabel}' " +
-                    "off=${exp.serialOffset} sz=${exp.serialSize} " +
-                    "propsOk=$propsOk hex@$afterProps=$tailHex; "
+            if (bestScene == null) {
+                // Append raw post-property hex diagnostic for reverse engineering custom UE1 builds
+                val probe = Ue1PackageParser.LittleEndianReader(slice)
+                skipHasStack(probe, exp.objectFlags)
+                val propsOk = Ue1BspParser.parseTaggedProperties(probe, pkg) != null
+                val afterProps = (slice.size - probe.remaining).coerceIn(0, slice.size)
+                val tailHex = hexPreview(slice.copyOfRange(afterProps, slice.size), 32)
+                diag.append(
+                    "ver=${pkg.packageVersion} lic=${pkg.licenseeVersion} " +
+                        "tables(n=${pkg.names.size},i=${pkg.imports.size},e=${pkg.exports.size}) " +
+                        "Export='${exp.objectName}' class='${exp.classLabel}' " +
+                        "off=${exp.serialOffset} sz=${exp.serialSize} " +
+                        "propsOk=$propsOk hex@$afterProps=$tailHex; "
+                )
+            }
+        }
+
+        if (bestScene != null && bestScore > 0.0) {
+            return MultiProfileResult(
+                scene = bestScene,
+                profileName = bestProfile,
+                diagnostics = bestScene.parseDiagnostics
             )
         }
 
@@ -342,7 +362,7 @@ object XcmBspParser {
         }
 
         // Vectors (FVector[])
-        val vecCount = readArrayCount(reader, profile.transArrayOwner, 250_000)
+        val vecCount = readArrayCount(reader, profile.transOwnerMode, 250_000)
             ?: return ProfileAttempt(error = "invalid Vectors count")
         if (vecCount.toLong() * 12L > reader.remaining.toLong()) {
             return ProfileAttempt(error = "truncated Vectors")
@@ -352,9 +372,12 @@ object XcmBspParser {
             if (!isFiniteVec3(v)) return ProfileAttempt(error = "non-finite Vectors")
             v
         }
+        if (!skipArrayOwnerSuffix(reader, profile.transOwnerMode)) {
+            return ProfileAttempt(error = "truncated Vectors owner suffix")
+        }
 
         // Points (FVector[])
-        val ptCount = readArrayCount(reader, profile.transArrayOwner, 250_000)
+        val ptCount = readArrayCount(reader, profile.transOwnerMode, 250_000)
             ?: return ProfileAttempt(error = "invalid Points count")
         if (ptCount.toLong() * 12L > reader.remaining.toLong()) {
             return ProfileAttempt(error = "truncated Points")
@@ -364,9 +387,12 @@ object XcmBspParser {
             if (!isFiniteVec3(p)) return ProfileAttempt(error = "non-finite Points")
             p
         }
+        if (!skipArrayOwnerSuffix(reader, profile.transOwnerMode)) {
+            return ProfileAttempt(error = "truncated Points owner suffix")
+        }
 
         // Nodes (FBspNode[])
-        val nodeCount = readArrayCount(reader, profile.transArrayOwner, 250_000)
+        val nodeCount = readArrayCount(reader, profile.transOwnerMode, 250_000)
             ?: return ProfileAttempt(error = "invalid Nodes count")
         val nodes = ArrayList<RawNode>(min(nodeCount, 65_536))
         for (i in 0 until nodeCount) {
@@ -399,9 +425,12 @@ object XcmBspParser {
             }
             nodes += RawNode(iVertPool = iVertPool, iSurf = iSurf, numVertices = numVerts)
         }
+        if (!skipArrayOwnerSuffix(reader, profile.transOwnerMode)) {
+            return ProfileAttempt(error = "truncated Nodes owner suffix")
+        }
 
         // Surfs (FBspSurf[])
-        val surfCount = readArrayCount(reader, profile.transArrayOwner, 150_000)
+        val surfCount = readArrayCount(reader, profile.transOwnerMode, 150_000)
             ?: return ProfileAttempt(error = "invalid Surfs count")
         val surfs = ArrayList<RawSurf>(min(surfCount, 65_536))
         for (i in 0 until surfCount) {
@@ -437,9 +466,12 @@ object XcmBspParser {
                 panV = panV
             )
         }
+        if (!skipArrayOwnerSuffix(reader, profile.transOwnerMode)) {
+            return ProfileAttempt(error = "truncated Surfs owner suffix")
+        }
 
         // Verts (FVert[])
-        val vertCount = readArrayCount(reader, profile.transArrayOwner, 600_000)
+        val vertCount = readArrayCount(reader, profile.transOwnerMode, 600_000)
             ?: return ProfileAttempt(error = "invalid Verts count")
         val vertPoints = IntArray(vertCount)
         for (i in 0 until vertCount) {
@@ -447,6 +479,9 @@ object XcmBspParser {
                 ?: return ProfileAttempt(error = "truncated FVert")
             readIndex(reader, profile.int32Indices) ?: return ProfileAttempt(error = "truncated FVert") // iSide
             vertPoints[i] = vp
+        }
+        if (!skipArrayOwnerSuffix(reader, profile.transOwnerMode)) {
+            return ProfileAttempt(error = "truncated Verts owner suffix")
         }
 
         // Structural validation & triangle emission
@@ -596,7 +631,7 @@ object XcmBspParser {
             )
         }
 
-        for (transOwner in listOf(false, true)) {
+        for (ownerMode in listOf(TransOwnerMode.NONE, TransOwnerMode.SUFFIX, TransOwnerMode.PREFIX)) {
             val batches = LinkedHashMap<String, MutableBatch>()
             var minX = Float.MAX_VALUE
             var minY = Float.MAX_VALUE
@@ -610,20 +645,23 @@ object XcmBspParser {
 
             for (exp in polyExports) {
                 val start = exp.serialOffset
+                if (start < 0 || start >= rawBytes.size || exp.serialSize <= 0 || exp.serialSize > rawBytes.size - start) continue
                 val end = start + exp.serialSize
-                if (start < 0 || start >= rawBytes.size || end > rawBytes.size) continue
 
                 val reader = Ue1PackageParser.LittleEndianReader(rawBytes.copyOfRange(start, end))
                 if (!skipHasStack(reader, exp.objectFlags)) continue
 
                 Ue1BspParser.parseTaggedProperties(reader, pkg) ?: continue
-                if (transOwner) {
+                if (ownerMode == TransOwnerMode.PREFIX) {
                     reader.readCompactIndex() ?: continue
                 }
                 if (reader.remaining < 8) continue
                 val numPolys = reader.readI32()
                 reader.readI32() // maxPolys
                 if (numPolys <= 0 || numPolys > 200_000) continue
+                if (ownerMode == TransOwnerMode.SUFFIX) {
+                    reader.readCompactIndex() ?: continue
+                }
 
                 for (p in 0 until numPolys) {
                     val numVerts = reader.readCompactIndex() ?: break
@@ -703,7 +741,11 @@ object XcmBspParser {
                         (maxY - minY) * (maxY - minY) +
                         (maxZ - minZ) * (maxZ - minZ)
                 ) * 0.5f)
-                val label = if (transOwner) "UE1 Polys Brush (TTrans)" else XcmFormat.UE1_POLYS_BRUSH.label
+                val label = when (ownerMode) {
+                    TransOwnerMode.NONE -> XcmFormat.UE1_POLYS_BRUSH.label
+                    TransOwnerMode.SUFFIX -> "UE1 Polys Brush (TTrans Suffix)"
+                    TransOwnerMode.PREFIX -> "UE1 Polys Brush (TTrans)"
+                }
 
                 return Ue1BspParser.BspParseResult(
                     scene = BspScene(
@@ -746,12 +788,19 @@ object XcmBspParser {
         if (magic != XCM1_MAGIC) {
             return Ue1BspParser.BspParseResult(error = "Invalid XCM1 magic.")
         }
-        r.readU32() // version
+        val version = r.readU32()
         val flags = r.readU32()
         val materialCount = r.readU32().toLong()
         val vertexCount = r.readU32().toLong()
         val polygonCount = r.readU32().toLong()
         repeat(6) { r.readF32() } // header bounds min/max
+        if (version == 0u || version > 16u) {
+            return Ue1BspParser.BspParseResult(error = "Unsupported XCM1 header version: $version")
+        }
+        if (version >= 2u && r.remaining >= 8) {
+            r.readU32() // optional v2 map index
+            r.readU32() // optional v2 extended flags
+        }
 
         if (materialCount > 16_384L || vertexCount > 500_000L || polygonCount > 500_000L) {
             return Ue1BspParser.BspParseResult(error = "XCM1 table counts exceed safe parser bounds.")
@@ -901,14 +950,22 @@ object XcmBspParser {
 
     private fun readArrayCount(
         reader: Ue1PackageParser.LittleEndianReader,
-        transOwner: Boolean,
+        ownerMode: TransOwnerMode,
         maxCount: Int
     ): Int? {
-        if (transOwner) {
+        if (ownerMode == TransOwnerMode.PREFIX) {
             reader.readCompactIndex() ?: return null
         }
         val count = reader.readCompactIndex() ?: return null
         return if (count in 0..maxCount) count else null
+    }
+
+    private fun skipArrayOwnerSuffix(
+        reader: Ue1PackageParser.LittleEndianReader,
+        ownerMode: TransOwnerMode
+    ): Boolean {
+        if (ownerMode != TransOwnerMode.SUFFIX) return true
+        return reader.readCompactIndex() != null
     }
 
     private fun readIndex(reader: Ue1PackageParser.LittleEndianReader, int32Mode: Boolean): Int? =

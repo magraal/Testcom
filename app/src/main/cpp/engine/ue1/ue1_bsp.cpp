@@ -127,13 +127,16 @@ bool parse_tagged_properties(
     std::unordered_map<std::string, TaggedProperty>& out_props
 ) {
     out_props.clear();
-    // Safe cap prevents runaway loops on malformed exports
-    for (int iter = 0; iter < 512; ++iter) {
+    // Safe cap prevents runaway loops on malformed exports while covering large maps
+    for (int iter = 0; iter < 4096; ++iter) {
         std::int32_t name_idx = 0;
         if (!reader.read_compact_index(name_idx)) {
             return false;
         }
-        const std::string prop_name = pkg.resolve_name(name_idx);
+        if (name_idx < 0 || static_cast<std::size_t>(name_idx) >= pkg.names().size()) {
+            return false;
+        }
+        const std::string& prop_name = pkg.names()[static_cast<std::size_t>(name_idx)].name;
         if (prop_name == "None") {
             return true;
         }
@@ -150,7 +153,10 @@ bool parse_tagged_properties(
         if (type == 10) {
             std::int32_t struct_idx = 0;
             if (!reader.read_compact_index(struct_idx)) return false;
-            struct_name = pkg.resolve_name(struct_idx);
+            if (struct_idx < 0 || static_cast<std::size_t>(struct_idx) >= pkg.names().size()) {
+                return false;
+            }
+            struct_name = pkg.names()[static_cast<std::size_t>(struct_idx)].name;
         }
 
         std::uint32_t prop_size = 0;

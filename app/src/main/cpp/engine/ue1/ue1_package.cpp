@@ -9,7 +9,7 @@ namespace enforcer {
 
 namespace {
 constexpr std::size_t kHeaderPreviewBytes = 128;
-constexpr std::int32_t kMaxGenerations = 128;
+constexpr std::int32_t kMaxGenerations = 512;
 } // namespace
 
 bool Ue1Package::parse(std::span<const std::uint8_t> raw_bytes,
@@ -67,8 +67,9 @@ bool Ue1Package::parse(std::span<const std::uint8_t> raw_bytes,
             error_ = "Truncated generation count in UE1 header.";
             return false;
         }
-        if (gen_count < 0 || gen_count > kMaxGenerations) {
-            error_ = "Invalid generation count in UE1 header.";
+        if (gen_count < 0 || gen_count > kMaxGenerations ||
+            static_cast<std::size_t>(gen_count) * 8U > reader.remaining()) {
+            error_ = "Invalid or truncated generation count in UE1 header.";
             return false;
         }
         header_.generations.reserve(static_cast<std::size_t>(gen_count));
@@ -89,9 +90,13 @@ bool Ue1Package::parse(std::span<const std::uint8_t> raw_bytes,
     }
 
     // Parse Name Table
-    if (header_.name_count > 0 && header_.name_offset >= 0 &&
-        static_cast<std::size_t>(header_.name_offset) < raw_bytes.size()) {
-        if (!reader.seek(static_cast<std::size_t>(header_.name_offset))) {
+    if (header_.name_count < 0 || header_.import_count < 0 || header_.export_count < 0) {
+        error_ = "Negative table count in UE1 package header.";
+        return false;
+    }
+    if (header_.name_count > 0) {
+        if (header_.name_offset < 0 || static_cast<std::size_t>(header_.name_offset) >= raw_bytes.size() ||
+            !reader.seek(static_cast<std::size_t>(header_.name_offset))) {
             error_ = "Name table offset out of bounds.";
             return false;
         }
@@ -109,9 +114,9 @@ bool Ue1Package::parse(std::span<const std::uint8_t> raw_bytes,
     }
 
     // Parse Import Table
-    if (header_.import_count > 0 && header_.import_offset >= 0 &&
-        static_cast<std::size_t>(header_.import_offset) < raw_bytes.size()) {
-        if (!reader.seek(static_cast<std::size_t>(header_.import_offset))) {
+    if (header_.import_count > 0) {
+        if (header_.import_offset < 0 || static_cast<std::size_t>(header_.import_offset) >= raw_bytes.size() ||
+            !reader.seek(static_cast<std::size_t>(header_.import_offset))) {
             error_ = "Import table offset out of bounds.";
             return false;
         }
@@ -134,9 +139,9 @@ bool Ue1Package::parse(std::span<const std::uint8_t> raw_bytes,
     }
 
     // Parse Export Table
-    if (header_.export_count > 0 && header_.export_offset >= 0 &&
-        static_cast<std::size_t>(header_.export_offset) < raw_bytes.size()) {
-        if (!reader.seek(static_cast<std::size_t>(header_.export_offset))) {
+    if (header_.export_count > 0) {
+        if (header_.export_offset < 0 || static_cast<std::size_t>(header_.export_offset) >= raw_bytes.size() ||
+            !reader.seek(static_cast<std::size_t>(header_.export_offset))) {
             error_ = "Export table offset out of bounds.";
             return false;
         }

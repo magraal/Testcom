@@ -11,6 +11,12 @@ import java.util.Locale
 object Ue1TextureDecoder {
 
     private const val TEXF_P8 = 0
+    private const val MAX_TEX_DIM = 2048
+
+    private fun isValidSlice(totalSize: Int, offset: Int, size: Int): Boolean {
+        if (offset < 0 || size <= 0) return false
+        return offset < totalSize && size <= (totalSize - offset)
+    }
 
     fun deterministicColor(key: String): FloatArray {
         var hash = 2166136261u
@@ -29,10 +35,9 @@ object Ue1TextureDecoder {
         pkg: Ue1PackageReport,
         exp: Ue1ExportEntry
     ): Ue1Palette? {
-        if (exp.serialSize <= 0 || exp.serialOffset < 0) return null
+        if (!isValidSlice(rawBytes.size, exp.serialOffset, exp.serialSize)) return null
         val start = exp.serialOffset
         val end = start + exp.serialSize
-        if (start >= rawBytes.size || end > rawBytes.size) return null
 
         val reader = Ue1PackageParser.LittleEndianReader(rawBytes.copyOfRange(start, end))
         Ue1BspParser.parseTaggedProperties(reader, pkg) ?: return null
@@ -51,10 +56,9 @@ object Ue1TextureDecoder {
         localPalettes: Map<Int, Ue1Palette>,
         packagePrefix: String = "local"
     ): Ue1DecodedTexture? {
-        if (exp.serialSize <= 0 || exp.serialOffset < 0) return null
+        if (!isValidSlice(rawBytes.size, exp.serialOffset, exp.serialSize)) return null
         val start = exp.serialOffset
         val end = start + exp.serialSize
-        if (start >= rawBytes.size || end > rawBytes.size) return null
 
         val reader = Ue1PackageParser.LittleEndianReader(rawBytes.copyOfRange(start, end))
         val props = Ue1BspParser.parseTaggedProperties(reader, pkg) ?: return null
@@ -128,9 +132,11 @@ object Ue1TextureDecoder {
         }
 
         val mip0 = indices ?: return null
-        if (width <= 0 || height <= 0 || width > 2048 || height > 2048) return null
-        val pixelCount = width * height
-        if (mip0.size < pixelCount) return null
+        if (width <= 0 || height <= 0 || width > MAX_TEX_DIM || height > MAX_TEX_DIM) return null
+        val pixelCountLong = width.toLong() * height.toLong()
+        if (pixelCountLong <= 0L || pixelCountLong > (Int.MAX_VALUE / 4).toLong()) return null
+        val pixelCount = pixelCountLong.toInt()
+        if (mip0.isEmpty() || mip0.size < pixelCount) return null
 
         val palette = when {
             paletteRef > 0 -> localPalettes[paletteRef]
@@ -202,7 +208,19 @@ object Ue1TextureDecoder {
     fun toBitmap(texture: Ue1DecodedTexture): Bitmap {
         val w = texture.width
         val h = texture.height
-        val count = w * h
+        val countLong = w.toLong() * h.toLong()
+        val expectedBytes = countLong * 4L
+        if (w <= 0 || h <= 0 || w > MAX_TEX_DIM || h > MAX_TEX_DIM ||
+            countLong <= 0L || expectedBytes > texture.rgbaPixels.size.toLong()
+        ) {
+            // Safe 2x2 fallback bitmap instead of crashing on malformed texture metadata
+            val fallback = intArrayOf(
+                0xFF4B5E6F.toInt(), 0xFF313F4B.toInt(),
+                0xFF313F4B.toInt(), 0xFF4B5E6F.toInt()
+            )
+            return Bitmap.createBitmap(fallback, 2, 2, Bitmap.Config.ARGB_8888)
+        }
+        val count = countLong.toInt()
         val pixels = IntArray(count)
         val rgba = texture.rgbaPixels
         for (i in 0 until count) {
