@@ -1,0 +1,6 @@
+{
+  "name": "Enforcer Port",
+  "description": "Native C++20/NDK Android runtime scaffold for X-COM: Enforcer (UE1 build 420, package v69) featuring OpenGL ES 3.0 viewport, case-insensitive UE1 VFS, package header/table inspector, and GitHub Actions cloud APK build.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

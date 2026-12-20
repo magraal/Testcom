@@ -1,0 +1,117 @@
+name: Build Android NDK APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      abis:
+        description: "Comma-separated target ABIs"
+        required: false
+        default: "arm64-v8a,armeabi-v7a"
+      build_type:
+        description: "Build variant (debug or release)"
+        required: false
+        default: "debug"
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    name: Build C++20/NDK APK (${{ inputs.abis || 'arm64-v8a,armeabi-v7a' }})
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK and CMake
+        run: |
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager "ndk;27.2.12479018" "cmake;3.31.6" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Ensure debug.keystore exists
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Make Gradle wrapper executable
+        run: |
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+          fi
+
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Run UE1 Binary & VFS unit tests
+        run: |
+          ./gradlew :app:testDebugUnitTest \
+            -PenableNdk=true \
+            -PabiFilters="${{ inputs.abis || 'arm64-v8a,armeabi-v7a' }}" \
+            -PndkVersion=27.2.12479018 \
+            -PcmakeVersion=3.31.6
+
+      - name: Assemble Debug APK with native C++20 libraries
+        if: ${{ (inputs.build_type || 'debug') == 'debug' }}
+        run: |
+          ./gradlew :app:assembleDebug \
+            -PenableNdk=true \
+            -PabiFilters="${{ inputs.abis || 'arm64-v8a,armeabi-v7a' }}" \
+            -PndkVersion=27.2.12479018 \
+            -PcmakeVersion=3.31.6
+
+      - name: Assemble Unsigned Release APK (if secrets configured, signs release)
+        if: ${{ inputs.build_type == 'release' }}
+        env:
+          KEYSTORE_PATH: ${{ secrets.KEYSTORE_PATH }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          ./gradlew :app:assembleRelease \
+            -PenableNdk=true \
+            -PabiFilters="${{ inputs.abis || 'arm64-v8a,armeabi-v7a' }}" \
+            -PndkVersion=27.2.12479018 \
+            -PcmakeVersion=3.31.6
+
+      - name: Verify compiled native .so ABIs
+        run: |
+          APK_PATH=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
+          echo "Inspecting APK: $APK_PATH"
+          unzip -l "$APK_PATH" | grep "libenforcer_native.so" || (echo "ERROR: native library missing!" && exit 1)
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: enforcer-port-${{ inputs.build_type || 'debug' }}-apk
+          path: app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 30

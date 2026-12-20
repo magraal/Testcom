@@ -1,0 +1,66 @@
+<resources>
+    <string name="app_name">Enforcer Port</string>
+
+    <!-- Navigation -->
+    <string name="nav_viewport">Viewport</string>
+    <string name="nav_vfs">VFS</string>
+    <string name="nav_package">Package</string>
+    <string name="nav_build">Build</string>
+
+    <!-- Viewport HUD -->
+    <string name="viewport_backend_ndk">NDK C++20</string>
+    <string name="viewport_backend_jvm">GLES3 Preview</string>
+    <string name="viewport_reset_camera">Reset camera</string>
+    <string name="viewport_toggle_grid">Toggle grid</string>
+    <string name="viewport_toggle_pause">Pause or resume</string>
+    <string name="viewport_move_stick_desc">Move camera joystick</string>
+    <string name="viewport_look_stick_desc">Look camera joystick</string>
+    <string name="viewport_hud_title">UE1 GLES 3.0 RUNTIME</string>
+
+    <!-- VFS -->
+    <string name="vfs_title">Case-Insensitive VFS</string>
+    <string name="vfs_subtitle">Maps Windows UE1 paths cleanly to Android storage</string>
+    <string name="vfs_select_folder">Select Game Folder (SAF)</string>
+    <string name="vfs_import_folder">Change Folder</string>
+    <string name="vfs_forget_folder">Forget</string>
+    <string name="vfs_rescan_folder">Rescan</string>
+    <string name="vfs_clear_cache">Clear</string>
+    <string name="vfs_search_hint">Test lookup (e.g. SYSTEM\\CORE.U)</string>
+    <string name="vfs_empty_title">No UE1 game folder linked</string>
+    <string name="vfs_empty_body">Tap Select Game Folder (SAF) to pick your legally owned X-COM: Enforcer directory using Android ACTION_OPEN_DOCUMENT_TREE with persistable read permission. Files are indexed directly without copying.</string>
+    <string name="vfs_import_progress">Indexing %1$s (%2$d files)</string>
+    <string name="vfs_lookup_found">MATCH: %1$s</string>
+    <string name="vfs_lookup_missing">No VFS entry matches \"%1$s\"</string>
+    <string name="vfs_clear_confirm_title">Forget saved SAF folder?</string>
+    <string name="vfs_clear_confirm_body">This releases the persisted read permission and clears the saved folder URI. Your original files are untouched.</string>
+    <string name="vfs_cancel">Cancel</string>
+    <string name="vfs_confirm_delete">Forget Folder</string>
+    <string name="vfs_persisted_badge">PERSISTED URI</string>
+    <string name="vfs_session_badge">SESSION URI</string>
+
+    <!-- Package Inspector -->
+    <string name="pkg_title">UE1 Package Inspector</string>
+    <string name="pkg_subtitle">Magic 0x9E2A83C1 · Target v69 / Licensee 0</string>
+    <string name="pkg_pick_file">Open Single Package</string>
+    <string name="pkg_verify_folder">Verify Folder Packages</string>
+    <string name="pkg_empty_title">No package loaded</string>
+    <string name="pkg_empty_body">Select a folder in the VFS tab to verify UE1 packages directly from disk, or open any single .u, .unr, .utx, .uax, or .umx file.</string>
+    <string name="pkg_tab_summary">Header</string>
+    <string name="pkg_tab_names">Names</string>
+    <string name="pkg_tab_exports">Exports</string>
+    <string name="pkg_tab_imports">Imports</string>
+    <string name="pkg_tab_hex">Hex</string>
+    <string name="pkg_filter_hint">Filter table entries…</string>
+    <string name="pkg_magic_valid">MAGIC VALID</string>
+    <string name="pkg_magic_invalid">MAGIC INVALID</string>
+    <string name="pkg_version_match">V69 / BUILD 420</string>
+    <string name="pkg_version_diff">CUSTOM VERSION</string>
+    <string name="pkg_folder_packages_title">PACKAGES IN SELECTED SAF FOLDER</string>
+
+    <!-- Build Cockpit -->
+    <string name="build_title">NDK &amp; Cloud Build</string>
+    <string name="build_subtitle">arm64-v8a &amp; armeabi-v7a · C++20 · GitHub Actions</string>
+    <string name="build_run_selftest">Run Parser Self-Test</string>
+    <string name="build_copy_workflow">Copy Workflow Path</string>
+    <string name="build_selftest_disclaimer">Runs in-memory binary assertions on synthetic bytes to verify little-endian decoding, CompactIndex, v69 header, and case-insensitive VFS lookup.</string>
+</resources>
