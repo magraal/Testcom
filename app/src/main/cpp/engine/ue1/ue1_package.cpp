@@ -1,7 +1,6 @@
 #include "engine/ue1/ue1_package.hpp"
 
 #include <algorithm>
-#include <cstddef>
 #include <cstdio>
 #include <sstream>
 
@@ -19,6 +18,7 @@ bool Ue1Package::parse(std::span<const std::uint8_t> raw_bytes,
     error_.clear();
     file_label_ = std::string(file_label);
     total_bytes_ = raw_bytes.size();
+    raw_data_.assign(raw_bytes.begin(), raw_bytes.end());
     header_ = {};
     names_.clear();
     imports_.clear();
@@ -80,12 +80,6 @@ bool Ue1Package::parse(std::span<const std::uint8_t> raw_bytes,
                 return false;
             }
             header_.generations.push_back(info);
-        }
-    } else {
-        if (!reader.read_i32(header_.heritage_count) ||
-            !reader.read_i32(header_.heritage_offset)) {
-            error_ = "Truncated heritage fields in pre-v68 UE1 header.";
-            return false;
         }
     }
 
@@ -169,6 +163,11 @@ bool Ue1Package::parse(std::span<const std::uint8_t> raw_bytes,
         }
         for (auto& exp : exports_) {
             exp.class_label = exp.class_ref == 0 ? "Class" : resolve_object_ref(exp.class_ref);
+            if (exp.package_ref != 0) {
+                exp.outer_name = resolve_object_ref(exp.package_ref);
+            } else {
+                exp.outer_name = "None";
+            }
         }
     }
 
@@ -199,6 +198,16 @@ std::string Ue1Package::resolve_object_ref(std::int32_t ref) const {
         return imports_[idx].object_name;
     }
     return "Import#" + std::to_string(-ref - 1);
+}
+
+std::span<const std::uint8_t> Ue1Package::get_export_data(std::size_t export_index) const {
+    if (export_index >= exports_.size()) return {};
+    const auto& exp = exports_[export_index];
+    if (exp.serial_size <= 0 || exp.serial_offset < 0) return {};
+    std::size_t offset = static_cast<std::size_t>(exp.serial_offset);
+    std::size_t size = static_cast<std::size_t>(exp.serial_size);
+    if (offset + size > raw_data_.size()) return {};
+    return std::span<const std::uint8_t>(raw_data_.data() + offset, size);
 }
 
 std::vector<std::string> Ue1Package::decode_package_flags(std::uint32_t flags) {

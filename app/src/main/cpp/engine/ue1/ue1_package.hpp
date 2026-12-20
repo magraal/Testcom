@@ -12,7 +12,6 @@ namespace enforcer {
 
 inline constexpr std::uint32_t kUe1PackageMagic = 0x9E2A83C1U;
 inline constexpr std::uint16_t kEnforcerTargetPackageVersion = 69;
-inline constexpr std::uint16_t kEnforcerTargetLicenseeVersion = 0;
 
 struct Ue1GenerationInfo {
     std::int32_t export_count = 0;
@@ -30,8 +29,6 @@ struct Ue1PackageHeader {
     std::int32_t export_offset = 0;
     std::int32_t import_count = 0;
     std::int32_t import_offset = 0;
-    std::int32_t heritage_count = 0;   // legacy < v68
-    std::int32_t heritage_offset = 0;  // legacy < v68
     FGuid guid{};
     std::vector<Ue1GenerationInfo> generations;
 };
@@ -63,9 +60,10 @@ struct Ue1ExportEntry {
 
     std::string object_name;
     std::string class_label;
+    std::string outer_name;
 };
 
-/// Parses Unreal Engine 1 packages (targeting build 420 / package version 69 / licensee 0).
+/// SurrealEngine-inspired UE1 UPackage Loader (.u, .utx, .uax, .xcm)
 class Ue1Package final {
 public:
     bool parse(std::span<const std::uint8_t> raw_bytes,
@@ -81,14 +79,11 @@ public:
     [[nodiscard]] const std::vector<Ue1ImportEntry>& imports() const noexcept { return imports_; }
     [[nodiscard]] const std::vector<Ue1ExportEntry>& exports() const noexcept { return exports_; }
 
-    /// Resolves a UE1 object reference index (>0 = export, <0 = import, 0 = None/Class).
     [[nodiscard]] std::string resolve_object_ref(std::int32_t ref) const;
     [[nodiscard]] std::string resolve_name(std::int32_t index) const;
+    [[nodiscard]] std::span<const std::uint8_t> get_export_data(std::size_t export_index) const;
 
-    /// Returns a JSON representation of the parsed header and decoded tables.
     [[nodiscard]] std::string to_json(std::size_t table_limit = 512) const;
-
-    /// Decodes standard UE1 package flag bits into human-readable names.
     [[nodiscard]] static std::vector<std::string> decode_package_flags(std::uint32_t flags);
 
 private:
@@ -98,6 +93,7 @@ private:
     std::string error_;
     std::string file_label_;
     std::size_t total_bytes_ = 0;
+    std::vector<std::uint8_t> raw_data_;
     Ue1PackageHeader header_{};
     std::vector<Ue1NameEntry> names_;
     std::vector<Ue1ImportEntry> imports_;

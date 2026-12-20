@@ -6,7 +6,6 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Optional standalone NativeActivity mode (defaults to OFF for SurfaceView/GLSurfaceView + Compose host)
 option(ENFORCER_USE_NATIVE_ACTIVITY "Build standalone android_native_app_glue entry point" OFF)
 
 set(ENGINE_SOURCES
@@ -17,6 +16,7 @@ set(ENGINE_SOURCES
     engine/ue1/ue1_actors.cpp
     engine/ue1/xcm_bsp_parser.cpp
     engine/ue1/ue1_texture.cpp
+    engine/audio/ue1_audio.cpp
     engine/sim/enforcer_sim.cpp
     engine/renderer/gles3_renderer.cpp
     engine/jni_bridge.cpp
@@ -65,10 +65,12 @@ find_library(log-lib log REQUIRED)
 find_library(android-lib android REQUIRED)
 find_library(egl-lib EGL REQUIRED)
 find_library(glesv3-lib GLESv3 REQUIRED)
+find_library(opensl-lib OpenSLES REQUIRED)
 
 target_link_libraries(enforcer_native PRIVATE
     ${log-lib}
     ${android-lib}
     ${egl-lib}
     ${glesv3-lib}
+    ${opensl-lib}
 )
