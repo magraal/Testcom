@@ -5,15 +5,20 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.engine.BspScene
+import com.example.engine.ControlMode
 import com.example.engine.EngineSelfTest
 import com.example.engine.EngineTelemetry
 import com.example.engine.NativeBridge
 import com.example.engine.RenderMode
 import com.example.engine.RepoFileItem
 import com.example.engine.SelfTestCheck
+import com.example.engine.SimHudSnapshot
+import com.example.engine.Ue1ActorLoader
+import com.example.engine.Ue1BootDiagnostics
 import com.example.engine.Ue1BspParser
 import com.example.engine.Ue1DecodedTexture
 import com.example.engine.Ue1HeaderVerification
@@ -21,6 +26,7 @@ import com.example.engine.Ue1PackageParser
 import com.example.engine.Ue1PackageReport
 import com.example.engine.Ue1TextureDecoder
 import com.example.engine.Ue1Vfs
+import com.example.engine.Ue1WorldSnapshot
 import com.example.engine.VfsEntry
 import com.example.engine.XcmBspParser
 import com.example.engine.XcmFormat
@@ -58,6 +64,10 @@ data class MainUiState(
     val packageTableFilter: String = "",
     val activeBspScene: BspScene? = null,
     val activeBspTextures: List<Ue1DecodedTexture> = emptyList(),
+    val activeWorld: Ue1WorldSnapshot? = null,
+    val bootDiagnostics: Ue1BootDiagnostics = Ue1BootDiagnostics(),
+    val controlMode: ControlMode = ControlMode.PLAY,
+    val hudSnapshot: SimHudSnapshot = SimHudSnapshot(),
     val renderMode: RenderMode = RenderMode.TEXTURED,
     val isLoadingBsp: Boolean = false,
     val bspLoadStatus: String = "",
@@ -79,9 +89,11 @@ private val DEFAULT_REPO_FILES = listOf(
     RepoFileItem("app/src/main/cpp/engine/vfs/ue1_vfs.cpp", "Thread-safe case-insensitive UE1 VFS", "C++"),
     RepoFileItem("app/src/main/cpp/engine/ue1/ue1_package.cpp", "UE1 header 0x9E2A83C1 v69 & tables parser", "C++"),
     RepoFileItem("app/src/main/cpp/engine/ue1/ue1_bsp.cpp", "UModel BSP extractor & UE1→GLES3 coords", "C++"),
+    RepoFileItem("app/src/main/cpp/engine/ue1/ue1_actors.cpp", "UE1 actor/object loader & script stubs", "C++"),
     RepoFileItem("app/src/main/cpp/engine/ue1/xcm_bsp_parser.cpp", ".xcm BSP parser (UModel, Polys & XCM1)", "C++"),
     RepoFileItem("app/src/main/cpp/engine/ue1/ue1_texture.cpp", "UPalette & TEXF_P8 → RGBA8 decoder", "C++"),
-    RepoFileItem("app/src/main/cpp/engine/renderer/gles3_renderer.cpp", "Textured GLES3 BSP renderer & camera", "C++"),
+    RepoFileItem("app/src/main/cpp/engine/sim/enforcer_sim.cpp", "60Hz BSP collision, pawn, weapon & AI sim", "C++"),
+    RepoFileItem("app/src/main/cpp/engine/renderer/gles3_renderer.cpp", "Textured GLES3 BSP renderer & overlay", "C++"),
     RepoFileItem("app/src/main/cpp/engine/jni_bridge.cpp", "JNI entry point binding Kotlin ↔ C++20", "JNI"),
     RepoFileItem("app/src/main/cpp/engine/native_activity_main.cpp", "Optional standalone NativeActivity + EGL loop", "EGL")
 )
@@ -116,6 +128,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(isPaused = !it.isPaused) }
     }
 
+    fun updateHudSnapshot(hud: SimHudSnapshot) {
+        _uiState.update { it.copy(hudSnapshot = hud) }
+    }
+
+    fun toggleControlMode() {
+        _uiState.update { it.copy(controlMode = it.controlMode.toggle()) }
+    }
+
     fun cycleRenderMode() {
         _uiState.update { it.copy(renderMode = it.renderMode.next()) }
     }
@@ -128,6 +148,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 activeBspScene = null,
                 activeBspTextures = emptyList(),
+                activeWorld = null,
                 bspLoadStatus = "",
                 bspLoadError = null
             )
@@ -162,6 +183,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     safTreeUri = null,
                     hasPersistedPermission = false
                 )
+            }
+            if (entries.isNotEmpty()) {
+                bootEntryLevel(autoTriggered = true)
+            } else {
+                val diag = Ue1BootDiagnostics(
+                    entryMapFound = false,
+                    warningLines = listOf("No SAF game folder linked yet. Select X-COM: Enforcer folder in VFS tab.")
+                )
+                Log.w("EnforcerBoot", "Startup: VFS empty — entry.xcm not found until game folder is mounted.")
+                _uiState.update { it.copy(bootDiagnostics = diag) }
             }
         }
     }
@@ -226,6 +257,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         importError = null
                     )
                 }
+                // Boot entry.xcm (and System/Maps diagnostics) automatically after SAF mount
+                bootEntryLevel(autoTriggered = true)
                 // Auto-verify headers of the first batch of UE1 packages when present
                 val pkgEntries = entries.filter { it.isUe1Package }
                 if (pkgEntries.isNotEmpty()) {
@@ -273,6 +306,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     inspectedTextures = emptyList(),
                     activeBspScene = null,
                     activeBspTextures = emptyList(),
+                    activeWorld = null,
+                    bootDiagnostics = Ue1BootDiagnostics(),
                     bspLoadStatus = "",
                     bspLoadError = null
                 )
@@ -439,7 +474,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun loadMapFromVfs(entry: VfsEntry) {
+    /**
+     * Resolves and boots entry.xcm (fallback entry.unr) from the mounted SAF/VFS tree,
+     * initializes LevelInfo/GameInfo and actors, and logs any missing classes/assets to logcat.
+     */
+    fun bootEntryLevel(autoTriggered: Boolean = false) {
+        val entry = vfs.resolveMap("entry.xcm") ?: vfs.resolveMap("entry.unr")
+        if (entry == null) {
+            val world = Ue1ActorLoader.defaultWorld(
+                mapLabel = "entry.xcm",
+                vfs = vfs,
+                referencedPackages = listOf("Core", "Engine", "Enforcer"),
+                entryMapFound = false
+            )
+            val missingMsg = "entry.xcm not found in mounted SAF/VFS tree"
+            val updatedDiag = world.diagnostics.copy(
+                warningLines = listOf(missingMsg) + world.diagnostics.warningLines
+            )
+            Log.w("EnforcerBoot", missingMsg)
+            _uiState.update {
+                it.copy(
+                    bootDiagnostics = updatedDiag,
+                    activeWorld = it.activeWorld ?: world.copy(diagnostics = updatedDiag),
+                    bspLoadStatus = if (!autoTriggered) missingMsg else it.bspLoadStatus
+                )
+            }
+            return
+        }
+        Log.i("EnforcerBoot", "Booting entry level: ${entry.virtualPath}")
+        loadMapFromVfs(entry, switchToViewport = !autoTriggered, isEntryBoot = true)
+    }
+
+    fun loadMapFromVfs(
+        entry: VfsEntry,
+        switchToViewport: Boolean = true,
+        isEntryBoot: Boolean = entry.fileName.startsWith("entry.", ignoreCase = true)
+    ) {
         val context = getApplication<Application>()
         viewModelScope.launch {
             _uiState.update {
@@ -450,39 +520,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
+            data class LoadedMapBundle(
+                val bytes: ByteArray,
+                val parsed: XcmBspParser.XcmParseResult,
+                val textures: List<Ue1DecodedTexture>,
+                val world: Ue1WorldSnapshot
+            )
+
             val outcome = withContext(Dispatchers.IO) {
                 val (parsed, mapBytes) = XcmBspParser.loadFromVfs(context, vfs, entry.virtualPath)
                 if (!parsed.ok || parsed.scene == null || mapBytes == null) {
-                    return@withContext Result.failure<Triple<ByteArray, XcmBspParser.XcmParseResult, List<Ue1DecodedTexture>>>(
+                    return@withContext Result.failure<LoadedMapBundle>(
                         IllegalStateException(parsed.error.ifEmpty { "Failed to parse ${entry.fileName}." })
                     )
                 }
                 val textures = XcmBspParser.collectTexturesFromVfs(context, vfs, mapBytes, parsed)
+                val world = Ue1ActorLoader.loadWorld(
+                    rawBytes = mapBytes,
+                    pkg = parsed.packageReport,
+                    mapLabel = entry.virtualPath,
+                    vfs = vfs,
+                    referencedPackages = parsed.referencedPackages,
+                    boundsCenter = parsed.scene.boundsCenter,
+                    entryMapFound = isEntryBoot
+                )
                 if (NativeBridge.isLoaded) {
                     runCatching {
                         NativeBridge.nativeLoadXcmFromBytes(mapBytes, entry.virtualPath)
                     }
                 }
-                Result.success(Triple(mapBytes, parsed, textures))
+                Result.success(LoadedMapBundle(mapBytes, parsed, textures, world))
             }
 
-            outcome.onSuccess { (mapBytes, parsed, textures) ->
-                val scene = parsed.scene!!
-                lastInspectedBytes = mapBytes
-                val texKeys = textures.map { it.key }.toSet()
+            outcome.onSuccess { bundle ->
+                val scene = bundle.parsed.scene!!
+                lastInspectedBytes = bundle.bytes
+                val texKeys = bundle.textures.map { it.key }.toSet()
                 val matched = scene.batches.count { it.textureKey in texKeys }
                 _uiState.update {
                     it.copy(
                         isLoadingBsp = false,
-                        packageReport = parsed.packageReport ?: it.packageReport,
+                        packageReport = bundle.parsed.packageReport ?: it.packageReport,
                         activeBspScene = scene,
-                        activeBspTextures = textures,
-                        bspLoadStatus = "${scene.formatLabel} · ${scene.polygonCount} polys · ${scene.triangleCount} tris · $matched/${scene.batches.size} textured",
+                        activeBspTextures = bundle.textures,
+                        activeWorld = bundle.world,
+                        bootDiagnostics = bundle.world.diagnostics,
+                        bspLoadStatus = "${scene.formatLabel} · ${scene.triangleCount} tris · $matched/${scene.batches.size} tex · ${bundle.world.diagnostics.actorCount} actors",
                         bspLoadError = null,
-                        activeTab = AppTab.VIEWPORT
+                        activeTab = if (switchToViewport) AppTab.VIEWPORT else it.activeTab
                     )
                 }
             }.onFailure { err ->
+                Log.w("EnforcerBoot", "Failed to load ${entry.virtualPath}: ${err.message}")
                 _uiState.update {
                     it.copy(
                         isLoadingBsp = false,
@@ -514,12 +603,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val outcome = withContext(Dispatchers.IO) {
                 val parsed = XcmBspParser.parseBytes(mapBytes, report.fileLabel)
                 if (!parsed.ok || parsed.scene == null) {
-                    return@withContext Result.failure<Pair<BspScene, List<Ue1DecodedTexture>>>(
+                    return@withContext Result.failure<Triple<BspScene, List<Ue1DecodedTexture>, Ue1WorldSnapshot>>(
                         IllegalStateException(parsed.error.ifEmpty { "Failed to extract BSP geometry." })
                     )
                 }
 
                 val allTextures = XcmBspParser.collectTexturesFromVfs(context, vfs, mapBytes, parsed)
+                val world = Ue1ActorLoader.loadWorld(
+                    rawBytes = mapBytes,
+                    pkg = parsed.packageReport,
+                    mapLabel = report.fileLabel,
+                    vfs = vfs,
+                    referencedPackages = parsed.referencedPackages,
+                    boundsCenter = parsed.scene.boundsCenter,
+                    entryMapFound = report.fileLabel.contains("entry", ignoreCase = true)
+                )
 
                 if (NativeBridge.isLoaded) {
                     runCatching {
@@ -527,10 +625,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                Result.success(parsed.scene to allTextures)
+                Result.success(Triple(parsed.scene, allTextures, world))
             }
 
-            outcome.onSuccess { (scene, textures) ->
+            outcome.onSuccess { (scene, textures, world) ->
                 val texKeys = textures.map { it.key }.toSet()
                 val matched = scene.batches.count { it.textureKey in texKeys }
                 _uiState.update {
@@ -538,7 +636,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         isLoadingBsp = false,
                         activeBspScene = scene,
                         activeBspTextures = textures,
-                        bspLoadStatus = "${scene.formatLabel} · ${scene.polygonCount} polys · ${scene.triangleCount} tris · $matched/${scene.batches.size} textured",
+                        activeWorld = world,
+                        bootDiagnostics = world.diagnostics,
+                        bspLoadStatus = "${scene.formatLabel} · ${scene.triangleCount} tris · $matched/${scene.batches.size} tex · ${world.diagnostics.actorCount} actors",
                         bspLoadError = null,
                         activeTab = AppTab.VIEWPORT
                     )

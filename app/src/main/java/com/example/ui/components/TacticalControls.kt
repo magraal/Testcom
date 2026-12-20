@@ -287,3 +287,73 @@ fun StatusBadge(
         )
     }
 }
+
+@Composable
+fun TacticalActionButton(
+    label: String,
+    contentDesc: String,
+    accentColor: Color,
+    testTag: String,
+    modifier: Modifier = Modifier,
+    size: Dp = 56.dp,
+    onPressedChange: (Boolean) -> Unit,
+    onTapPulse: () -> Unit = {}
+) {
+    var held by remember { mutableStateOf(false) }
+    val currentHeldChange by rememberUpdatedState(onPressedChange)
+    val currentPulse by rememberUpdatedState(onTapPulse)
+
+    val bg = if (held) {
+        accentColor.copy(alpha = 0.34f)
+    } else {
+        MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+    }
+    val stroke = if (held) {
+        accentColor
+    } else {
+        accentColor.copy(alpha = 0.60f)
+    }
+    val content = if (held) accentColor else MaterialTheme.colorScheme.onSurface
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(size)
+            .clip(RoundedCornerShape(14.dp))
+            .background(bg)
+            .border(1.5.dp, stroke, RoundedCornerShape(14.dp))
+            .semantics { contentDescription = contentDesc }
+            .testTag(testTag)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val pointerId = down.id
+                    down.consume()
+                    held = true
+                    currentPulse()
+                    currentHeldChange(true)
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            if (!change.pressed) {
+                                change.consume()
+                                break
+                            }
+                            change.consume()
+                        }
+                    } finally {
+                        held = false
+                        currentHeldChange(false)
+                    }
+                }
+            }
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = content
+        )
+    }
+}
+

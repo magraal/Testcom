@@ -23,6 +23,18 @@
     <string name="viewport_clear_bsp">Clear loaded BSP map</string>
     <string name="viewport_no_map_hint">No .xcm/.unr map loaded — open one in VFS or Package tab</string>
     <string name="viewport_pick_map">Select map to load in viewport</string>
+    <string name="viewport_menu_open">Open game menu</string>
+    <string name="viewport_mode_play">PLAY</string>
+    <string name="viewport_mode_spec">SPEC</string>
+    <string name="viewport_toggle_mode">Toggle Play or Spectator mode</string>
+    <string name="viewport_action_fire">Fire plasma weapon</string>
+    <string name="viewport_action_jump">Jump</string>
+    <string name="viewport_action_use">Interact or activate trigger</string>
+    <string name="viewport_boot_entry">Boot entry.xcm</string>
+    <string name="viewport_restart_level">Restart Level</string>
+    <string name="viewport_resume">Resume</string>
+    <string name="viewport_menu_title">ENFORCER LAUNCH MENU</string>
+    <string name="viewport_boot_log_title">BOOT DIAGNOSTICS</string>
 
     <!-- VFS -->
     <string name="vfs_title">Case-Insensitive VFS</string>

@@ -39,8 +39,13 @@ object NativeBridge {
     external fun nativeSetSpeedMultiplier(multiplier: Float)
     external fun nativeSetShowGrid(show: Boolean)
     external fun nativeSetPaused(paused: Boolean)
+    external fun nativeSetControlMode(mode: Int)
+    external fun nativeSetActionInputs(fireHeld: Boolean, jumpHeld: Boolean, useHeld: Boolean)
+    external fun nativeQueueActionPulse(fire: Boolean, jump: Boolean, use: Boolean)
+    external fun nativeRestartSimulation()
     external fun nativeResetCamera()
     external fun nativeGetTelemetryJson(): String
+    external fun nativeGetHudJson(): String
 
     fun safeBuildInfo(): String? = if (isLoaded) {
         runCatching { nativeGetBuildInfo() }.getOrNull()

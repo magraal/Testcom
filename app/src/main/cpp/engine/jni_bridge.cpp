@@ -1,5 +1,6 @@
 #include "engine/common/log.hpp"
 #include "engine/renderer/gles3_renderer.hpp"
+#include "engine/ue1/ue1_actors.hpp"
 #include "engine/ue1/ue1_bsp.hpp"
 #include "engine/ue1/ue1_package.hpp"
 #include "engine/ue1/ue1_texture.hpp"
@@ -124,7 +125,10 @@ std::string upload_xcm_result(const std::vector<std::uint8_t>& bytes, enforcer::
     const std::string fmt_label = enforcer::XcmBspParser::format_name(parsed.format);
     const std::string profile = parsed.profile_name.empty() ? fmt_label : parsed.profile_name;
     const std::string diag = parsed.diagnostics.empty() ? parsed.scene.parse_diagnostics : parsed.diagnostics;
-    g_renderer.set_bsp_scene(std::move(parsed.scene), std::move(textures));
+    auto world = enforcer::load_world_actors(bytes, pkg_ptr, parsed.scene.map_label, parsed.scene.bounds_center);
+    const std::size_t actor_count = world.actors.size();
+    const std::size_t stub_count = world.stubbed_classes.size();
+    g_renderer.set_bsp_scene(std::move(parsed.scene), std::move(textures), std::move(world));
 
     return "{\"ok\":true,\"format\":\"" + json_escape(fmt_label) +
            "\",\"profile\":\"" + json_escape(profile) +
@@ -134,6 +138,8 @@ std::string upload_xcm_result(const std::vector<std::uint8_t>& bytes, enforcer::
            ",\"triangles\":" + std::to_string(tri_count) +
            ",\"batches\":" + std::to_string(batch_count) +
            ",\"textures\":" + std::to_string(tex_count) +
+           ",\"actors\":" + std::to_string(actor_count) +
+           ",\"stubs\":" + std::to_string(stub_count) +
            ",\"diagnostics\":\"" + json_escape(diag) + "\"}";
 }
 
@@ -359,6 +365,50 @@ Java_com_example_engine_NativeBridge_nativeSetPaused(JNIEnv*, jobject, jboolean 
 JNIEXPORT void JNICALL
 Java_com_example_engine_NativeBridge_nativeResetCamera(JNIEnv*, jobject) {
     g_renderer.reset_camera();
+}
+
+JNIEXPORT void JNICALL
+Java_com_example_engine_NativeBridge_nativeSetControlMode(JNIEnv*, jobject, jint mode) {
+    g_renderer.set_control_mode(mode == 1 ? enforcer::ControlMode::Play : enforcer::ControlMode::Spectator);
+}
+
+JNIEXPORT void JNICALL
+Java_com_example_engine_NativeBridge_nativeSetActionInputs(JNIEnv*, jobject, jboolean fire, jboolean jump, jboolean use) {
+    g_renderer.set_action_inputs(fire == JNI_TRUE, jump == JNI_TRUE, use == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_example_engine_NativeBridge_nativeQueueActionPulse(JNIEnv*, jobject, jboolean fire, jboolean jump, jboolean use) {
+    g_renderer.queue_action_pulse(fire == JNI_TRUE, jump == JNI_TRUE, use == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_example_engine_NativeBridge_nativeRestartSimulation(JNIEnv*, jobject) {
+    g_renderer.restart_simulation();
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_example_engine_NativeBridge_nativeGetHudJson(JNIEnv* env, jobject) {
+    const auto h = g_renderer.hud_telemetry();
+    char buf[768];
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "{\"mode\":%d,\"hp\":%d,\"maxHp\":%d,\"armor\":%d,\"maxArmor\":%d,"
+        "\"ammo\":%d,\"maxAmmo\":%d,\"score\":%d,\"aliveEnemies\":%d,\"totalEnemies\":%d,"
+        "\"triggersActivated\":%d,\"totalTriggers\":%d,\"grounded\":%s,"
+        "\"muzzleFlash\":%.2f,\"damageFlash\":%.2f,\"recoilKick\":%.2f,"
+        "\"message\":\"%s\",\"mapTitle\":\"%s\",\"gameClass\":\"%s\",\"ticks\":%llu}",
+        h.control_mode, h.health, h.max_health, h.armor, h.max_armor,
+        h.ammo, h.max_ammo, h.score, h.alive_enemies, h.total_enemies,
+        h.triggers_activated, h.total_triggers, h.grounded ? "true" : "false",
+        h.muzzle_flash, h.damage_flash, h.recoil_kick,
+        json_escape(h.active_message).c_str(),
+        json_escape(h.map_title).c_str(),
+        json_escape(h.game_class).c_str(),
+        static_cast<unsigned long long>(h.fixed_ticks)
+    );
+    return std_to_jstring(env, buf);
 }
 
 JNIEXPORT jstring JNICALL

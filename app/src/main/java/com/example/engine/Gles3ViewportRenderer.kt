@@ -20,7 +20,8 @@ import kotlin.math.sin
  * matching GLSL #version 300 es textured BSP pipeline directly via GLES30.
  */
 class Gles3ViewportRenderer(
-    private val onTelemetryUpdate: (EngineTelemetry) -> Unit
+    private val onTelemetryUpdate: (EngineTelemetry) -> Unit,
+    private val onHudUpdate: (SimHudSnapshot) -> Unit = {}
 ) : GLSurfaceView.Renderer {
 
     private class GpuTexture(
@@ -60,10 +61,17 @@ class Gles3ViewportRenderer(
     @Volatile private var showGrid = true
     @Volatile private var paused = false
     @Volatile private var renderMode = RenderMode.TEXTURED
+    @Volatile private var controlMode = ControlMode.PLAY
+    @Volatile private var fireHeld = false
+    @Volatile private var jumpHeld = false
+    @Volatile private var useHeld = false
+    @Volatile private var pendingRestartSim = false
 
+    private val sim = EnforcerSimulation()
     private val sceneLock = Any()
     private var currentScene: BspScene? = null
     private var currentTextures: List<Ue1DecodedTexture> = emptyList()
+    private var currentWorld: Ue1WorldSnapshot? = null
     private var pendingUpload = false
     private var pendingClear = false
 
@@ -88,6 +96,10 @@ class Gles3ViewportRenderer(
     private var rigVao = 0
     private var rigVbo = 0
     private var rigVertexCount = 0
+    private var overlayVao = 0
+    private var overlayVbo = 0
+    private var overlayDirectBuf: FloatBuffer? = null
+    private var overlayBufCapacityFloats = 0
 
     private val gpuBatches = ArrayList<GpuBspBatch>()
     private val gpuTextures = LinkedHashMap<String, GpuTexture>()
@@ -166,11 +178,52 @@ class Gles3ViewportRenderer(
         }
     }
 
-    fun setBspScene(scene: BspScene?, textures: List<Ue1DecodedTexture>) {
+    fun setControlMode(mode: ControlMode) {
+        controlMode = mode
+        if (NativeBridge.isLoaded) {
+            NativeBridge.nativeSetControlMode(mode.nativeValue)
+        }
+    }
+
+    fun setActionInputs(fire: Boolean, jump: Boolean, use: Boolean) {
+        fireHeld = fire
+        jumpHeld = jump
+        useHeld = use
+        if (NativeBridge.isLoaded) {
+            NativeBridge.nativeSetActionInputs(fire, jump, use)
+        }
+    }
+
+    fun queueFirePulse() {
+        sim.queueFire()
+        if (NativeBridge.isLoaded) NativeBridge.nativeQueueActionPulse(true, false, false)
+    }
+
+    fun queueJumpPulse() {
+        sim.queueJump()
+        if (NativeBridge.isLoaded) NativeBridge.nativeQueueActionPulse(false, true, false)
+    }
+
+    fun queueUsePulse() {
+        sim.queueUse()
+        if (NativeBridge.isLoaded) NativeBridge.nativeQueueActionPulse(false, false, true)
+    }
+
+    fun restartSimulation() {
+        pendingRestartSim = true
+        if (NativeBridge.isLoaded) NativeBridge.nativeRestartSimulation()
+    }
+
+    fun setBspScene(
+        scene: BspScene?,
+        textures: List<Ue1DecodedTexture>,
+        world: Ue1WorldSnapshot? = null
+    ) {
         synchronized(sceneLock) {
-            if (scene === currentScene && textures === currentTextures) return
+            if (scene === currentScene && textures === currentTextures && world === currentWorld) return
             currentScene = scene
             currentTextures = textures
+            currentWorld = world
             if (scene != null) {
                 pendingUpload = true
                 pendingClear = false
@@ -185,6 +238,7 @@ class Gles3ViewportRenderer(
         synchronized(sceneLock) {
             currentScene = null
             currentTextures = emptyList()
+            currentWorld = null
             pendingClear = true
             pendingUpload = false
         }
@@ -227,6 +281,7 @@ class Gles3ViewportRenderer(
             NativeBridge.nativeSetShowGrid(showGrid)
             NativeBridge.nativeSetPaused(paused)
             NativeBridge.nativeSetRenderMode(renderMode.nativeValue)
+            NativeBridge.nativeSetControlMode(controlMode.nativeValue)
             return
         }
 
@@ -513,22 +568,26 @@ class Gles3ViewportRenderer(
         val sceneToUpload: BspScene?
         val texturesToUpload: List<Ue1DecodedTexture>
         val shouldClear: Boolean
+        val worldToUpload: Ue1WorldSnapshot?
         synchronized(sceneLock) {
             shouldClear = pendingClear
             if (pendingUpload && currentScene != null) {
                 sceneToUpload = currentScene
                 texturesToUpload = currentTextures
+                worldToUpload = currentWorld
                 pendingUpload = false
                 pendingClear = false
             } else {
                 sceneToUpload = null
                 texturesToUpload = emptyList()
+                worldToUpload = null
                 pendingClear = false
             }
         }
 
         if (shouldClear) {
             releaseBspResources()
+            sim.clearWorld()
             return
         }
         val scene = sceneToUpload ?: run {
@@ -573,7 +632,14 @@ class Gles3ViewportRenderer(
         activeTriangleCount = scene.triangleCount
         activeBoundsCenter = scene.boundsCenter
         activeBoundsRadius = max(1f, scene.boundsRadius)
-        if (hasLoadedBsp) {
+        sim.loadWorld(scene, worldToUpload)
+        if (controlMode == ControlMode.PLAY) {
+            posX = sim.player.posX
+            posY = sim.player.posY
+            posZ = sim.player.posZ
+            yawDeg = sim.player.yawDeg
+            pitchDeg = sim.player.pitchDeg
+        } else if (hasLoadedBsp) {
             frameCameraToBounds(activeBoundsCenter, activeBoundsRadius)
         }
     }
@@ -613,6 +679,36 @@ class Gles3ViewportRenderer(
                         )
                     }
                 }
+                val hudJson = runCatching { NativeBridge.nativeGetHudJson() }.getOrNull()
+                if (!hudJson.isNullOrBlank()) {
+                    runCatching {
+                        val h = JSONObject(hudJson)
+                        onHudUpdate(
+                            SimHudSnapshot(
+                                controlMode = if (h.optInt("mode", 1) == 1) ControlMode.PLAY else ControlMode.SPECTATOR,
+                                health = h.optInt("hp", 100),
+                                maxHealth = h.optInt("maxHp", 100),
+                                armor = h.optInt("armor", 0),
+                                maxArmor = h.optInt("maxArmor", 100),
+                                ammo = h.optInt("ammo", 60),
+                                maxAmmo = h.optInt("maxAmmo", 120),
+                                score = h.optInt("score", 0),
+                                aliveEnemies = h.optInt("aliveEnemies", 0),
+                                totalEnemies = h.optInt("totalEnemies", 0),
+                                triggersActivated = h.optInt("triggersActivated", 0),
+                                totalTriggers = h.optInt("totalTriggers", 0),
+                                grounded = h.optBoolean("grounded", false),
+                                muzzleFlash = h.optDouble("muzzleFlash", 0.0).toFloat(),
+                                damageFlash = h.optDouble("damageFlash", 0.0).toFloat(),
+                                recoilKick = h.optDouble("recoilKick", 0.0).toFloat(),
+                                activeMessage = h.optString("message", ""),
+                                mapTitle = h.optString("mapTitle", ""),
+                                gameClass = h.optString("gameClass", ""),
+                                fixedTicks = h.optLong("ticks", 0L)
+                            )
+                        )
+                    }
+                }
             }
             return
         }
@@ -629,31 +725,56 @@ class Gles3ViewportRenderer(
             fpsWindowStartNs = now
         }
 
+        if (pendingRestartSim) {
+            pendingRestartSim = false
+            sim.resetSimulation()
+        }
         if (!paused) {
             timeSec += dt
         }
-        // Spectator free-camera remains unrestricted even while scene animation is paused.
-        val baseSpeed = if (hasLoadedBsp) (activeBoundsRadius * 0.65f).coerceIn(6.5f, 36f) else 6.5f
-        val next = stepSpectatorCamera(
-            posX = posX,
-            posY = posY,
-            posZ = posZ,
-            yawDeg = yawDeg,
-            pitchDeg = pitchDeg,
-            moveX = moveX,
-            moveY = moveY,
-            moveZ = moveZ,
-            lookX = lookX,
-            lookY = lookY,
-            baseSpeed = baseSpeed,
-            speedMultiplier = speedMultiplier,
-            dt = dt
-        )
-        posX = next.posX
-        posY = next.posY
-        posZ = next.posZ
-        yawDeg = next.yawDeg
-        pitchDeg = next.pitchDeg
+        if (controlMode == ControlMode.PLAY) {
+            if (!paused) {
+                sim.stepFrame(
+                    rawDt = dt,
+                    moveX = moveX,
+                    moveY = moveY,
+                    lookX = lookX,
+                    lookY = lookY,
+                    fireHeld = fireHeld,
+                    jumpHeld = jumpHeld,
+                    useHeld = useHeld,
+                    speedMultiplier = speedMultiplier
+                )
+            }
+            posX = sim.player.posX
+            posY = sim.player.posY
+            posZ = sim.player.posZ
+            yawDeg = sim.player.yawDeg
+            pitchDeg = sim.player.pitchDeg
+        } else {
+            // Spectator free-camera remains unrestricted even while scene animation is paused.
+            val baseSpeed = if (hasLoadedBsp) (activeBoundsRadius * 0.65f).coerceIn(6.5f, 36f) else 6.5f
+            val next = stepSpectatorCamera(
+                posX = posX,
+                posY = posY,
+                posZ = posZ,
+                yawDeg = yawDeg,
+                pitchDeg = pitchDeg,
+                moveX = moveX,
+                moveY = moveY,
+                moveZ = moveZ,
+                lookX = lookX,
+                lookY = lookY,
+                baseSpeed = baseSpeed,
+                speedMultiplier = speedMultiplier,
+                dt = dt
+            )
+            posX = next.posX
+            posY = next.posY
+            posZ = next.posZ
+            yawDeg = next.yawDeg
+            pitchDeg = next.pitchDeg
+        }
 
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
 
@@ -790,9 +911,34 @@ class Gles3ViewportRenderer(
             GLES30.glLineWidth(2f)
             GLES30.glDrawArrays(GLES30.GL_LINES, 0, rigVertexCount)
         }
+        // Dynamic simulation overlay: projectiles, enemy capsules, triggers, pickups, spawn markers & sparks
+        if (lineProgram != 0 && overlayVao != 0) {
+            val overlayData = sim.buildOverlayLines()
+            if (overlayData.isNotEmpty()) {
+                val needed = overlayData.size
+                if (overlayDirectBuf == null || overlayBufCapacityFloats < needed) {
+                    val newCap = max(needed, max(2048, overlayBufCapacityFloats * 2))
+                    overlayDirectBuf = ByteBuffer.allocateDirect(newCap * 4)
+                        .order(ByteOrder.nativeOrder())
+                        .asFloatBuffer()
+                    overlayBufCapacityFloats = newCap
+                }
+                val fb = overlayDirectBuf!!
+                fb.clear()
+                fb.put(overlayData, 0, needed)
+                fb.position(0)
+                GLES30.glUseProgram(lineProgram)
+                GLES30.glUniformMatrix4fv(lineMvpLoc, 1, false, vpMatrix, 0)
+                GLES30.glBindVertexArray(overlayVao)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, overlayVbo)
+                GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, needed * 4, fb, GLES30.GL_DYNAMIC_DRAW)
+                GLES30.glLineWidth(2.2f)
+                GLES30.glDrawArrays(GLES30.GL_LINES, 0, needed / LINE_FLOATS_PER_VERTEX)
+            }
+        }
         GLES30.glBindVertexArray(0)
 
-        if (now - lastTelemetryPostNs >= 200_000_000L) {
+        if (now - lastTelemetryPostNs >= 120_000_000L) {
             lastTelemetryPostNs = now
             onTelemetryUpdate(
                 EngineTelemetry(
@@ -813,6 +959,7 @@ class Gles3ViewportRenderer(
                     usingNdk = false
                 )
             )
+            onHudUpdate(sim.hudSnapshot(controlMode))
         }
     }
 
@@ -850,6 +997,21 @@ class Gles3ViewportRenderer(
         val (rVao, rVbo) = uploadLineBuffer(rigData.toFloatArray())
         rigVao = rVao
         rigVbo = rVbo
+
+        val oVao = IntArray(1)
+        val oVbo = IntArray(1)
+        GLES30.glGenVertexArrays(1, oVao, 0)
+        GLES30.glGenBuffers(1, oVbo, 0)
+        overlayVao = oVao[0]
+        overlayVbo = oVbo[0]
+        GLES30.glBindVertexArray(overlayVao)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, overlayVbo)
+        val stride = LINE_FLOATS_PER_VERTEX * 4
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, stride, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 4, GLES30.GL_FLOAT, false, stride, 3 * 4)
+        GLES30.glBindVertexArray(0)
     }
 
     private fun buildWireframeEdges(triVerts: FloatArray, rgb: FloatArray): FloatArray {

@@ -14,8 +14,10 @@ set(ENGINE_SOURCES
     engine/vfs/ue1_vfs.cpp
     engine/ue1/ue1_package.cpp
     engine/ue1/ue1_bsp.cpp
+    engine/ue1/ue1_actors.cpp
     engine/ue1/xcm_bsp_parser.cpp
     engine/ue1/ue1_texture.cpp
+    engine/sim/enforcer_sim.cpp
     engine/renderer/gles3_renderer.cpp
     engine/jni_bridge.cpp
 )

@@ -395,6 +395,14 @@ void Gles3Renderer::release_gl_resources() noexcept {
         glDeleteVertexArrays(1, &vao_rig_);
         vao_rig_ = 0;
     }
+    if (vbo_overlay_ != 0) {
+        glDeleteBuffers(1, &vbo_overlay_);
+        vbo_overlay_ = 0;
+    }
+    if (vao_overlay_ != 0) {
+        glDeleteVertexArrays(1, &vao_overlay_);
+        vao_overlay_ = 0;
+    }
     if (line_program_ != 0) {
         glDeleteProgram(line_program_);
         line_program_ = 0;
@@ -513,6 +521,16 @@ void Gles3Renderer::build_scene_buffers() {
     glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(LineVertex),
                           reinterpret_cast<void*>(3 * sizeof(float)));
 
+    glGenVertexArrays(1, &vao_overlay_);
+    glGenBuffers(1, &vbo_overlay_);
+    glBindVertexArray(vao_overlay_);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_overlay_);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(OverlayLineVertex), reinterpret_cast<void*>(0));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(OverlayLineVertex),
+                          reinterpret_cast<void*>(3 * sizeof(float)));
+
     glBindVertexArray(0);
 }
 
@@ -597,6 +615,30 @@ void Gles3Renderer::set_render_mode(RenderMode mode) noexcept {
     telemetry_.render_mode = static_cast<int>(mode);
 }
 
+void Gles3Renderer::set_control_mode(ControlMode mode) noexcept {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    control_mode_ = mode;
+}
+
+void Gles3Renderer::set_action_inputs(bool fire_held, bool jump_held, bool use_held) noexcept {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    fire_held_ = fire_held;
+    jump_held_ = jump_held;
+    use_held_ = use_held;
+}
+
+void Gles3Renderer::queue_action_pulse(bool fire, bool jump, bool use) noexcept {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (fire) sim_.queue_fire();
+    if (jump) sim_.queue_jump();
+    if (use) sim_.queue_use();
+}
+
+void Gles3Renderer::restart_simulation() noexcept {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    pending_restart_sim_ = true;
+}
+
 void Gles3Renderer::apply_frame_camera_locked(const Vec3f& center, float radius) noexcept {
     const float dist = std::clamp(radius * 1.45f, 6.0f, 64.0f);
     telemetry_.pos_x = center.x;
@@ -626,10 +668,11 @@ void Gles3Renderer::reset_camera() noexcept {
     }
 }
 
-void Gles3Renderer::set_bsp_scene(BspScene scene, std::vector<Ue1DecodedTexture> textures) {
+void Gles3Renderer::set_bsp_scene(BspScene scene, std::vector<Ue1DecodedTexture> textures, Ue1WorldSnapshot world) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     pending_scene_ = std::move(scene);
     pending_textures_ = std::move(textures);
+    pending_world_ = std::move(world);
     has_pending_bsp_ = true;
     pending_clear_bsp_ = false;
 }
@@ -640,6 +683,7 @@ void Gles3Renderer::clear_bsp_scene() {
     has_pending_bsp_ = false;
     pending_scene_ = {};
     pending_textures_.clear();
+    pending_world_ = {};
 }
 
 void Gles3Renderer::process_pending_scene() {
@@ -647,6 +691,7 @@ void Gles3Renderer::process_pending_scene() {
     bool has_new_scene = false;
     BspScene scene{};
     std::vector<Ue1DecodedTexture> textures;
+    Ue1WorldSnapshot world{};
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (pending_clear_bsp_) {
@@ -655,8 +700,10 @@ void Gles3Renderer::process_pending_scene() {
         } else if (has_pending_bsp_) {
             scene = std::move(pending_scene_);
             textures = std::move(pending_textures_);
+            world = std::move(pending_world_);
             pending_scene_ = {};
             pending_textures_.clear();
+            pending_world_ = {};
             has_pending_bsp_ = false;
             has_new_scene = true;
         }
@@ -665,6 +712,8 @@ void Gles3Renderer::process_pending_scene() {
     if (should_clear) {
         release_bsp_resources();
         std::lock_guard<std::mutex> lock(state_mutex_);
+        sim_.clear_world();
+        cached_hud_ = sim_.hud_snapshot(control_mode_);
         telemetry_.bsp_triangles = 0;
         telemetry_.bsp_batches = 0;
         telemetry_.uploaded_textures = 0;
@@ -751,7 +800,15 @@ void Gles3Renderer::process_pending_scene() {
         has_loaded_bsp_ = !gpu_batches_.empty();
         active_bounds_center_ = scene.bounds_center;
         active_bounds_radius_ = std::max(1.0f, scene.bounds_radius);
-        if (has_loaded_bsp_) {
+        sim_.load_world(&scene, &world);
+        cached_hud_ = sim_.hud_snapshot(control_mode_);
+        if (control_mode_ == ControlMode::Play) {
+            telemetry_.pos_x = sim_.player_x();
+            telemetry_.pos_y = sim_.player_y();
+            telemetry_.pos_z = sim_.player_z();
+            telemetry_.yaw_deg = sim_.player_yaw_deg();
+            telemetry_.pitch_deg = sim_.player_pitch_deg();
+        } else if (has_loaded_bsp_) {
             apply_frame_camera_locked(active_bounds_center_, active_bounds_radius_);
         }
         telemetry_.bsp_triangles = scene.triangle_count;
@@ -770,6 +827,11 @@ void Gles3Renderer::process_pending_scene() {
 CameraTelemetry Gles3Renderer::telemetry() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
     return telemetry_;
+}
+
+SimHudTelemetry Gles3Renderer::hud_telemetry() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return cached_hud_;
 }
 
 std::array<float, 16> Gles3Renderer::perspective(float fovy_rad, float aspect, float z_near, float z_far) noexcept {
@@ -860,32 +922,49 @@ void Gles3Renderer::on_draw_frame() {
         if (!paused_) {
             time_sec_ += dt;
         }
-        // Spectator free-camera remains unrestricted even while scene animation is paused.
-        telemetry_.yaw_deg += look_x_ * 105.0f * dt;
-        while (telemetry_.yaw_deg > 180.0f) telemetry_.yaw_deg -= 360.0f;
-        while (telemetry_.yaw_deg <= -180.0f) telemetry_.yaw_deg += 360.0f;
-        // Dragging right joystick UP (look_y_ > 0) pitches camera UP cleanly.
-        telemetry_.pitch_deg = std::clamp(telemetry_.pitch_deg + look_y_ * 88.0f * dt, -89.0f, 89.0f);
+        if (pending_restart_sim_) {
+            pending_restart_sim_ = false;
+            sim_.reset();
+        }
+        if (control_mode_ == ControlMode::Play) {
+            if (!paused_) {
+                sim_.step_frame(dt, move_x_, move_y_, look_x_, look_y_, fire_held_, jump_held_, use_held_, speed_multiplier_);
+            }
+            telemetry_.pos_x = sim_.player_x();
+            telemetry_.pos_y = sim_.player_y();
+            telemetry_.pos_z = sim_.player_z();
+            telemetry_.yaw_deg = sim_.player_yaw_deg();
+            telemetry_.pitch_deg = sim_.player_pitch_deg();
+        } else {
+            // Spectator free-camera remains unrestricted even while scene animation is paused.
+            telemetry_.yaw_deg += look_x_ * 105.0f * dt;
+            while (telemetry_.yaw_deg > 180.0f) telemetry_.yaw_deg -= 360.0f;
+            while (telemetry_.yaw_deg <= -180.0f) telemetry_.yaw_deg += 360.0f;
+            // Dragging right joystick UP (look_y_ > 0) pitches camera UP cleanly.
+            telemetry_.pitch_deg = std::clamp(telemetry_.pitch_deg + look_y_ * 88.0f * dt, -89.0f, 89.0f);
 
-        const float yaw_rad = telemetry_.yaw_deg * kDegToRad;
-        const float pitch_rad = telemetry_.pitch_deg * kDegToRad;
-        const float sin_y = std::sin(yaw_rad);
-        const float cos_y = std::cos(yaw_rad);
-        const float sin_p = std::sin(pitch_rad);
-        const float cos_p = std::cos(pitch_rad);
+            const float yaw_rad = telemetry_.yaw_deg * kDegToRad;
+            const float pitch_rad = telemetry_.pitch_deg * kDegToRad;
+            const float sin_y = std::sin(yaw_rad);
+            const float cos_y = std::cos(yaw_rad);
+            const float sin_p = std::sin(pitch_rad);
+            const float cos_p = std::cos(pitch_rad);
 
-        const float base_speed = has_bsp ? std::clamp(bounds_radius * 0.65f, 6.5f, 36.0f) : 6.5f;
-        const float move_speed = base_speed * speed_multiplier_;
+            const float base_speed = has_bsp ? std::clamp(bounds_radius * 0.65f, 6.5f, 36.0f) : 6.5f;
+            const float move_speed = base_speed * speed_multiplier_;
 
-        const float fwd_x = sin_y * cos_p;
-        const float fwd_y = sin_p;
-        const float fwd_z = -cos_y * cos_p;
-        const float right_x = cos_y;
-        const float right_z = sin_y;
+            const float fwd_x = sin_y * cos_p;
+            const float fwd_y = sin_p;
+            const float fwd_z = -cos_y * cos_p;
+            const float right_x = cos_y;
+            const float right_z = sin_y;
 
-        telemetry_.pos_x += (right_x * move_x_ + fwd_x * move_y_) * move_speed * dt;
-        telemetry_.pos_y += (fwd_y * move_y_ + move_z_) * move_speed * dt;
-        telemetry_.pos_z += (right_z * move_x_ + fwd_z * move_y_) * move_speed * dt;
+            telemetry_.pos_x += (right_x * move_x_ + fwd_x * move_y_) * move_speed * dt;
+            telemetry_.pos_y += (fwd_y * move_y_ + move_z_) * move_speed * dt;
+            telemetry_.pos_z += (right_z * move_x_ + fwd_z * move_y_) * move_speed * dt;
+        }
+        cached_hud_ = sim_.hud_snapshot(control_mode_);
+        sim_.build_overlay_lines(overlay_verts_);
 
         pos_x = telemetry_.pos_x;
         pos_y = telemetry_.pos_y;
@@ -1030,6 +1109,21 @@ void Gles3Renderer::on_draw_frame() {
         glBindVertexArray(vao_rig_);
         glLineWidth(2.0f);
         glDrawArrays(GL_LINES, 0, rig_vertex_count_);
+    }
+
+    if (line_program_ != 0 && vao_overlay_ != 0 && !overlay_verts_.empty()) {
+        glUseProgram(line_program_);
+        glUniformMatrix4fv(line_mvp_loc_, 1, GL_FALSE, vp.data());
+        glBindVertexArray(vao_overlay_);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_overlay_);
+        glBufferData(
+            GL_ARRAY_BUFFER,
+            static_cast<GLsizeiptr>(overlay_verts_.size() * sizeof(OverlayLineVertex)),
+            overlay_verts_.data(),
+            GL_DYNAMIC_DRAW
+        );
+        glLineWidth(2.2f);
+        glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(overlay_verts_.size()));
     }
 
     glBindVertexArray(0);

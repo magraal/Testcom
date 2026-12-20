@@ -1,5 +1,7 @@
 #pragma once
 
+#include "engine/sim/enforcer_sim.hpp"
+#include "engine/ue1/ue1_actors.hpp"
 #include "engine/ue1/ue1_bsp.hpp"
 #include "engine/ue1/ue1_texture.hpp"
 
@@ -60,14 +62,19 @@ public:
     void set_show_grid(bool show) noexcept { show_grid_ = show; }
     void set_paused(bool paused) noexcept { paused_ = paused; }
     void set_render_mode(RenderMode mode) noexcept;
+    void set_control_mode(ControlMode mode) noexcept;
+    void set_action_inputs(bool fire_held, bool jump_held, bool use_held) noexcept;
+    void queue_action_pulse(bool fire, bool jump, bool use) noexcept;
+    void restart_simulation() noexcept;
     void reset_camera() noexcept;
     void frame_camera_to_bounds(const Vec3f& center, float radius) noexcept;
 
-    /// Queues a parsed UE1 UModel BSP scene and optional decoded P8 textures for upload on the GL thread.
-    void set_bsp_scene(BspScene scene, std::vector<Ue1DecodedTexture> textures);
+    /// Queues a parsed UE1 UModel BSP scene, optional decoded P8 textures, and actor world for upload on the GL thread.
+    void set_bsp_scene(BspScene scene, std::vector<Ue1DecodedTexture> textures, Ue1WorldSnapshot world = {});
     void clear_bsp_scene();
 
     [[nodiscard]] CameraTelemetry telemetry() const;
+    [[nodiscard]] SimHudTelemetry hud_telemetry() const;
 
 private:
     struct GpuTexture {
@@ -145,6 +152,10 @@ private:
     GLuint vbo_rig_ = 0;
     GLsizei rig_vertex_count_ = 0;
 
+    GLuint vao_overlay_ = 0;
+    GLuint vbo_overlay_ = 0;
+    std::vector<OverlayLineVertex> overlay_verts_;
+
     std::vector<GpuBspBatch> gpu_batches_;
     std::unordered_map<std::string, GpuTexture> gpu_textures_;
     std::unordered_map<std::string, GpuTexture> gpu_textures_by_bare_name_;
@@ -176,12 +187,21 @@ private:
     float look_x_ = 0.0f;
     float look_y_ = 0.0f;
     float speed_multiplier_ = 1.0f;
+    bool fire_held_ = false;
+    bool jump_held_ = false;
+    bool use_held_ = false;
+    bool pending_restart_sim_ = false;
+    ControlMode control_mode_ = ControlMode::Play;
     RenderMode render_mode_ = RenderMode::Textured;
+
+    EnforcerSimulation sim_{};
+    SimHudTelemetry cached_hud_{};
 
     bool pending_clear_bsp_ = false;
     bool has_pending_bsp_ = false;
     BspScene pending_scene_{};
     std::vector<Ue1DecodedTexture> pending_textures_;
+    Ue1WorldSnapshot pending_world_{};
 
     CameraTelemetry telemetry_{};
 };

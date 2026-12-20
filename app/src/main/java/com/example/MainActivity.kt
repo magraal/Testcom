@@ -217,13 +217,20 @@ private fun ActiveTabContent(
                 isPaused = state.isPaused,
                 bspScene = state.activeBspScene,
                 bspTextures = state.activeBspTextures,
+                activeWorld = state.activeWorld,
+                bootDiagnostics = state.bootDiagnostics,
+                controlMode = state.controlMode,
+                hudSnapshot = state.hudSnapshot,
                 renderMode = state.renderMode,
                 availableMaps = maps,
                 onTelemetryUpdate = viewModel::updateTelemetry,
+                onHudUpdate = viewModel::updateHudSnapshot,
+                onToggleControlMode = viewModel::toggleControlMode,
                 onToggleGrid = viewModel::toggleGrid,
                 onTogglePaused = viewModel::togglePaused,
                 onCycleRenderMode = viewModel::cycleRenderMode,
-                onSelectMap = viewModel::loadMapFromVfs,
+                onSelectMap = { entry -> viewModel.loadMapFromVfs(entry) },
+                onBootEntry = { viewModel.bootEntryLevel(autoTriggered = false) },
                 onClearBsp = viewModel::clearActiveBsp
             )
         }
