@@ -102,7 +102,20 @@ android {
     compose = true
     buildConfig = true
   }
-  testOptions { unitTests { isIncludeAndroidResources = true } }
+  val roboRepo = project.findProperty("robolectricRepoUrl")?.toString()
+  val roboRepoId = project.findProperty("robolectricRepoId")?.toString() ?: "google-maven-central"
+
+  testOptions {
+    unitTests {
+      isIncludeAndroidResources = true
+      all { test ->
+        if (!roboRepo.isNullOrBlank()) {
+          test.systemProperty("robolectric.dependency.repo.url", roboRepo)
+          test.systemProperty("robolectric.dependency.repo.id", roboRepoId)
+        }
+      }
+    }
+  }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true

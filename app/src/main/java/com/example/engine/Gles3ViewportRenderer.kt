@@ -470,8 +470,7 @@ class Gles3ViewportRenderer(
                 GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
                 for (b in gpuBatches) {
                     val tex = gpuTextures[b.textureKey]
-                    val useTex = mode == RenderMode.TEXTURED && tex != null
-                    if (useTex && tex != null) {
+                    if (mode == RenderMode.TEXTURED && tex != null) {
                         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex.id)
                         GLES30.glUniform1i(bspUseTexLoc, 1)
                         GLES30.glUniform2f(
