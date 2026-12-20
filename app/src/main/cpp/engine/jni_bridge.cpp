@@ -332,8 +332,18 @@ Java_com_example_engine_NativeBridge_nativeSetMoveInput(JNIEnv*, jobject, jfloat
 }
 
 JNIEXPORT void JNICALL
+Java_com_example_engine_NativeBridge_nativeSetVerticalInput(JNIEnv*, jobject, jfloat z) {
+    g_renderer.set_vertical_input(z);
+}
+
+JNIEXPORT void JNICALL
 Java_com_example_engine_NativeBridge_nativeSetLookInput(JNIEnv*, jobject, jfloat yaw, jfloat pitch) {
     g_renderer.set_look_input(yaw, pitch);
+}
+
+JNIEXPORT void JNICALL
+Java_com_example_engine_NativeBridge_nativeSetSpeedMultiplier(JNIEnv*, jobject, jfloat multiplier) {
+    g_renderer.set_speed_multiplier(multiplier);
 }
 
 JNIEXPORT void JNICALL

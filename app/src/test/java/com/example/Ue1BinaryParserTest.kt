@@ -1188,6 +1188,119 @@ class Ue1BinaryParserTest {
         assertTrue(res.scene!!.batches.all { it.uvsNormalized })
     }
 
+    @Test
+    fun stepsSpectatorCameraFreelyInAllAxes() {
+        // Right stick UP (lookY = +1) pitches camera UP (positive pitchDeg)
+        val lookUp = com.example.engine.Gles3ViewportRenderer.stepSpectatorCamera(
+            posX = 0f, posY = 0f, posZ = 0f,
+            yawDeg = 0f, pitchDeg = 0f,
+            moveX = 0f, moveY = 0f, moveZ = 0f,
+            lookX = 0f, lookY = 1f,
+            baseSpeed = 10f, speedMultiplier = 1f, dt = 0.5f
+        )
+        assertTrue("Expected positive pitch when looking up, got ${lookUp.pitchDeg}", lookUp.pitchDeg > 0f)
+        assertEquals(0f, lookUp.yawDeg, 1e-4f)
+
+        // Pitch clamps cleanly at +89 and -89
+        val clampHigh = com.example.engine.Gles3ViewportRenderer.stepSpectatorCamera(
+            posX = 0f, posY = 0f, posZ = 0f,
+            yawDeg = 0f, pitchDeg = 80f,
+            moveX = 0f, moveY = 0f, moveZ = 0f,
+            lookX = 0f, lookY = 1f,
+            baseSpeed = 10f, speedMultiplier = 1f, dt = 1f
+        )
+        assertEquals(89f, clampHigh.pitchDeg, 1e-4f)
+
+        val clampLow = com.example.engine.Gles3ViewportRenderer.stepSpectatorCamera(
+            posX = 0f, posY = 0f, posZ = 0f,
+            yawDeg = 0f, pitchDeg = -80f,
+            moveX = 0f, moveY = 0f, moveZ = 0f,
+            lookX = 0f, lookY = -1f,
+            baseSpeed = 10f, speedMultiplier = 1f, dt = 1f
+        )
+        assertEquals(-89f, clampLow.pitchDeg, 1e-4f)
+
+        // Yaw wraps cleanly into (-180, 180]
+        val wrappedRight = com.example.engine.Gles3ViewportRenderer.stepSpectatorCamera(
+            posX = 0f, posY = 0f, posZ = 0f,
+            yawDeg = 170f, pitchDeg = 0f,
+            moveX = 0f, moveY = 0f, moveZ = 0f,
+            lookX = 1f, lookY = 0f,
+            baseSpeed = 10f, speedMultiplier = 1f, dt = 0.5f
+        )
+        assertTrue("Expected yaw wrapped <= 180 and > -180, got ${wrappedRight.yawDeg}", wrappedRight.yawDeg > -180f && wrappedRight.yawDeg <= 180f)
+        assertTrue("Expected yaw wrapped to negative side, got ${wrappedRight.yawDeg}", wrappedRight.yawDeg < 0f)
+
+        val wrappedLeft = com.example.engine.Gles3ViewportRenderer.stepSpectatorCamera(
+            posX = 0f, posY = 0f, posZ = 0f,
+            yawDeg = -170f, pitchDeg = 0f,
+            moveX = 0f, moveY = 0f, moveZ = 0f,
+            lookX = -1f, lookY = 0f,
+            baseSpeed = 10f, speedMultiplier = 1f, dt = 0.5f
+        )
+        assertTrue("Expected yaw wrapped <= 180 and > -180, got ${wrappedLeft.yawDeg}", wrappedLeft.yawDeg > -180f && wrappedLeft.yawDeg <= 180f)
+        assertTrue("Expected yaw wrapped to positive side, got ${wrappedLeft.yawDeg}", wrappedLeft.yawDeg > 0f)
+
+        // Left stick forward at yaw = 0, pitch = +30 flies forward (-Z) and upward (+Y)
+        val flyForward = com.example.engine.Gles3ViewportRenderer.stepSpectatorCamera(
+            posX = 0f, posY = 0f, posZ = 0f,
+            yawDeg = 0f, pitchDeg = 30f,
+            moveX = 0f, moveY = 1f, moveZ = 0f,
+            lookX = 0f, lookY = 0f,
+            baseSpeed = 10f, speedMultiplier = 1f, dt = 1f
+        )
+        assertEquals(0f, flyForward.posX, 1e-4f)
+        assertEquals(5f, flyForward.posY, 1e-3f)
+        assertEquals(-8.660254f, flyForward.posZ, 1e-3f)
+
+        // Left stick strafe right at yaw = 0 moves purely +X regardless of pitch
+        val strafe = com.example.engine.Gles3ViewportRenderer.stepSpectatorCamera(
+            posX = 1f, posY = 2f, posZ = 3f,
+            yawDeg = 0f, pitchDeg = 45f,
+            moveX = 1f, moveY = 0f, moveZ = 0f,
+            lookX = 0f, lookY = 0f,
+            baseSpeed = 10f, speedMultiplier = 1f, dt = 0.5f
+        )
+        assertEquals(6f, strafe.posX, 1e-4f)
+        assertEquals(2f, strafe.posY, 1e-4f)
+        assertEquals(3f, strafe.posZ, 1e-4f)
+
+        // Vertical Z-axis input moves GL Y / UE Z independently of camera pitch
+        val climb = com.example.engine.Gles3ViewportRenderer.stepSpectatorCamera(
+            posX = 0f, posY = 4f, posZ = 0f,
+            yawDeg = 35f, pitchDeg = -40f,
+            moveX = 0f, moveY = 0f, moveZ = 1f,
+            lookX = 0f, lookY = 0f,
+            baseSpeed = 10f, speedMultiplier = 1f, dt = 0.5f
+        )
+        assertEquals(0f, climb.posX, 1e-4f)
+        assertEquals(9f, climb.posY, 1e-4f)
+        assertEquals(0f, climb.posZ, 1e-4f)
+
+        val descend = com.example.engine.Gles3ViewportRenderer.stepSpectatorCamera(
+            posX = 0f, posY = 4f, posZ = 0f,
+            yawDeg = 35f, pitchDeg = 40f,
+            moveX = 0f, moveY = 0f, moveZ = -1f,
+            lookX = 0f, lookY = 0f,
+            baseSpeed = 10f, speedMultiplier = 1f, dt = 0.5f
+        )
+        assertEquals(0f, descend.posX, 1e-4f)
+        assertEquals(-1f, descend.posY, 1e-4f)
+        assertEquals(0f, descend.posZ, 1e-4f)
+
+        // Speed multiplier 2.5x scales displacement linearly, and out-of-range inputs are clamped to [-1, 1]
+        val boosted = com.example.engine.Gles3ViewportRenderer.stepSpectatorCamera(
+            posX = 0f, posY = 0f, posZ = 0f,
+            yawDeg = 0f, pitchDeg = 0f,
+            moveX = 5f, moveY = 0f, moveZ = -3f,
+            lookX = 0f, lookY = 0f,
+            baseSpeed = 10f, speedMultiplier = 2.5f, dt = 1f
+        )
+        assertEquals(25f, boosted.posX, 1e-4f)
+        assertEquals(-25f, boosted.posY, 1e-4f)
+        assertEquals(0f, boosted.posZ, 1e-4f)
+    }
+
     private class ByteArrayBuilder {
         private val stream = java.io.ByteArrayOutputStream()
         val size: Int get() = stream.size()

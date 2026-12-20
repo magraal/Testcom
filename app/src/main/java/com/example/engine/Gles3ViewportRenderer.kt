@@ -53,8 +53,10 @@ class Gles3ViewportRenderer(
 
     @Volatile private var moveX = 0f
     @Volatile private var moveY = 0f
+    @Volatile private var moveZ = 0f
     @Volatile private var lookX = 0f
     @Volatile private var lookY = 0f
+    @Volatile private var speedMultiplier = 1f
     @Volatile private var showGrid = true
     @Volatile private var paused = false
     @Volatile private var renderMode = RenderMode.TEXTURED
@@ -131,10 +133,20 @@ class Gles3ViewportRenderer(
         if (NativeBridge.isLoaded) NativeBridge.nativeSetMoveInput(moveX, moveY)
     }
 
+    fun setVerticalInput(z: Float) {
+        moveZ = z.coerceIn(-1f, 1f)
+        if (NativeBridge.isLoaded) NativeBridge.nativeSetVerticalInput(moveZ)
+    }
+
     fun setLookInput(yaw: Float, pitch: Float) {
         lookX = yaw.coerceIn(-1f, 1f)
         lookY = pitch.coerceIn(-1f, 1f)
         if (NativeBridge.isLoaded) NativeBridge.nativeSetLookInput(lookX, lookY)
+    }
+
+    fun setSpeedMultiplier(multiplier: Float) {
+        speedMultiplier = multiplier.coerceIn(0.25f, 8f)
+        if (NativeBridge.isLoaded) NativeBridge.nativeSetSpeedMultiplier(speedMultiplier)
     }
 
     fun setShowGrid(show: Boolean) {
@@ -619,15 +631,29 @@ class Gles3ViewportRenderer(
 
         if (!paused) {
             timeSec += dt
-            yawDeg += lookX * 95f * dt
-            pitchDeg = (pitchDeg - lookY * 72f * dt).coerceIn(-75f, 75f)
-            val yawRad = Math.toRadians(yawDeg.toDouble()).toFloat()
-            val sinY = sin(yawRad)
-            val cosY = cos(yawRad)
-            val speed = if (hasLoadedBsp) (activeBoundsRadius * 0.65f).coerceIn(6.5f, 36f) else 6.5f
-            posX += (moveX * cosY + moveY * sinY) * speed * dt
-            posZ += (moveX * sinY - moveY * cosY) * speed * dt
         }
+        // Spectator free-camera remains unrestricted even while scene animation is paused.
+        val baseSpeed = if (hasLoadedBsp) (activeBoundsRadius * 0.65f).coerceIn(6.5f, 36f) else 6.5f
+        val next = stepSpectatorCamera(
+            posX = posX,
+            posY = posY,
+            posZ = posZ,
+            yawDeg = yawDeg,
+            pitchDeg = pitchDeg,
+            moveX = moveX,
+            moveY = moveY,
+            moveZ = moveZ,
+            lookX = lookX,
+            lookY = lookY,
+            baseSpeed = baseSpeed,
+            speedMultiplier = speedMultiplier,
+            dt = dt
+        )
+        posX = next.posX
+        posY = next.posY
+        posZ = next.posZ
+        yawDeg = next.yawDeg
+        pitchDeg = next.pitchDeg
 
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
 
@@ -972,6 +998,71 @@ class Gles3ViewportRenderer(
         private const val MAX_TEXTURE_WARNINGS = 16
         private const val LINE_FLOATS_PER_VERTEX = 7
         private const val BSP_FLOATS_PER_VERTEX = 8
+        internal const val YAW_SPEED_DEG_PER_SEC = 105f
+        internal const val PITCH_SPEED_DEG_PER_SEC = 88f
+        internal const val PITCH_CLAMP_DEG = 89f
+
+        internal data class CameraPose(
+            val posX: Float,
+            val posY: Float,
+            val posZ: Float,
+            val yawDeg: Float,
+            val pitchDeg: Float
+        )
+
+        /**
+         * Advances free-fly spectator camera state:
+         *  - Right stick (lookX, lookY) controls yaw & pitch freely (up = pitch up, clamped ±89°).
+         *  - Left stick (moveX, moveY) strafes horizontally and flies along the full 3D forward vector.
+         *  - Vertical axis (moveZ) climbs/descends along the unrestricted elevation plane (UE Z / GL Y).
+         */
+        internal fun stepSpectatorCamera(
+            posX: Float,
+            posY: Float,
+            posZ: Float,
+            yawDeg: Float,
+            pitchDeg: Float,
+            moveX: Float,
+            moveY: Float,
+            moveZ: Float,
+            lookX: Float,
+            lookY: Float,
+            baseSpeed: Float,
+            speedMultiplier: Float,
+            dt: Float
+        ): CameraPose {
+            var nextYaw = yawDeg + lookX.coerceIn(-1f, 1f) * YAW_SPEED_DEG_PER_SEC * dt
+            while (nextYaw > 180f) nextYaw -= 360f
+            while (nextYaw <= -180f) nextYaw += 360f
+            val nextPitch = (pitchDeg + lookY.coerceIn(-1f, 1f) * PITCH_SPEED_DEG_PER_SEC * dt)
+                .coerceIn(-PITCH_CLAMP_DEG, PITCH_CLAMP_DEG)
+
+            val yawRad = Math.toRadians(nextYaw.toDouble()).toFloat()
+            val pitchRad = Math.toRadians(nextPitch.toDouble()).toFloat()
+            val sinY = sin(yawRad)
+            val cosY = cos(yawRad)
+            val sinP = sin(pitchRad)
+            val cosP = cos(pitchRad)
+
+            val speed = baseSpeed * speedMultiplier.coerceIn(0.25f, 8f)
+            val mx = moveX.coerceIn(-1f, 1f)
+            val my = moveY.coerceIn(-1f, 1f)
+            val mz = moveZ.coerceIn(-1f, 1f)
+
+            val fwdX = sinY * cosP
+            val fwdY = sinP
+            val fwdZ = -cosY * cosP
+            val rightX = cosY
+            val rightZ = sinY
+
+            return CameraPose(
+                posX = posX + (rightX * mx + fwdX * my) * speed * dt,
+                posY = posY + (fwdY * my + mz) * speed * dt,
+                posZ = posZ + (rightZ * mx + fwdZ * my) * speed * dt,
+                yawDeg = nextYaw,
+                pitchDeg = nextPitch
+            )
+        }
 
         private const val LINE_VERTEX_SHADER = """#version 300 es
 precision highp float;

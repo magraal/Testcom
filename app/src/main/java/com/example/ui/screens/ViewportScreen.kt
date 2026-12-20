@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,6 +26,7 @@ import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Texture
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -60,6 +62,7 @@ import com.example.engine.Gles3ViewportRenderer
 import com.example.engine.RenderMode
 import com.example.engine.Ue1DecodedTexture
 import com.example.engine.VfsEntry
+import com.example.ui.components.SpectatorVerticalPad
 import com.example.ui.components.StatusBadge
 import com.example.ui.components.VirtualJoystick
 import java.util.Locale
@@ -84,6 +87,7 @@ fun ViewportScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var showMapMenu by remember { mutableStateOf(false) }
+    var speedBoost by remember { mutableStateOf(false) }
 
     val renderer = remember {
         Gles3ViewportRenderer(onTelemetryUpdate = onTelemetryUpdate)
@@ -92,6 +96,7 @@ fun ViewportScreen(
     LaunchedEffect(showGrid) { renderer.setShowGrid(showGrid) }
     LaunchedEffect(isPaused) { renderer.setPaused(isPaused) }
     LaunchedEffect(renderMode) { renderer.setRenderMode(renderMode) }
+    LaunchedEffect(speedBoost) { renderer.setSpeedMultiplier(if (speedBoost) 2.5f else 1f) }
     LaunchedEffect(bspScene, bspTextures) {
         if (bspScene != null) {
             renderer.setBspScene(bspScene, bspTextures)
@@ -289,6 +294,21 @@ fun ViewportScreen(
                         contentDescription = stringResource(R.string.viewport_cycle_mode)
                     )
                 }
+                FilledTonalIconButton(
+                    onClick = { speedBoost = !speedBoost },
+                    colors = if (speedBoost) {
+                        IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.primary
+                        )
+                    } else btnColors,
+                    modifier = Modifier.testTag("toggle_speed_boost_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Speed,
+                        contentDescription = stringResource(R.string.viewport_speed_boost)
+                    )
+                }
                 if (availableMaps.isNotEmpty()) {
                     Box {
                         FilledTonalIconButton(
@@ -336,29 +356,42 @@ fun ViewportScreen(
                     }
                 }
                 StatusBadge(
-                    text = renderMode.label.uppercase(Locale.US),
+                    text = if (speedBoost) "2.5× ${renderMode.label.uppercase(Locale.US)}" else renderMode.label.uppercase(Locale.US),
                     accentColor = MaterialTheme.colorScheme.primary,
                     containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.80f)
                 )
             }
         }
 
-        // Bottom twin-stick touch controls
+        // Bottom spectator twin-stick + Z-axis elevation touch controls
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 20.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.Bottom
         ) {
-            VirtualJoystick(
-                label = "MOVE",
-                accentColor = MaterialTheme.colorScheme.primary,
-                contentDesc = stringResource(R.string.viewport_move_stick_desc),
-                modifier = Modifier.testTag("move_joystick"),
-                onVectorChange = { x, y -> renderer.setMoveInput(x, y) }
-            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.Bottom
+            ) {
+                VirtualJoystick(
+                    label = "MOVE",
+                    accentColor = MaterialTheme.colorScheme.primary,
+                    contentDesc = stringResource(R.string.viewport_move_stick_desc),
+                    modifier = Modifier.testTag("move_joystick"),
+                    onVectorChange = { x, y -> renderer.setMoveInput(x, y) }
+                )
+                SpectatorVerticalPad(
+                    upContentDesc = stringResource(R.string.viewport_move_up_desc),
+                    downContentDesc = stringResource(R.string.viewport_move_down_desc),
+                    accentColor = MaterialTheme.colorScheme.tertiary,
+                    onVerticalChange = { z -> renderer.setVerticalInput(z) },
+                    modifier = Modifier.testTag("vertical_elevation_pad")
+                )
+            }
             VirtualJoystick(
                 label = "LOOK",
                 accentColor = MaterialTheme.colorScheme.secondary,

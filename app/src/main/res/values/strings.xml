@@ -15,6 +15,9 @@
     <string name="viewport_toggle_pause">Pause or resume</string>
     <string name="viewport_move_stick_desc">Move camera joystick</string>
     <string name="viewport_look_stick_desc">Look camera joystick</string>
+    <string name="viewport_move_up_desc">Fly camera up</string>
+    <string name="viewport_move_down_desc">Fly camera down</string>
+    <string name="viewport_speed_boost">Toggle fast camera speed</string>
     <string name="viewport_hud_title">UE1 GLES 3.0 RUNTIME</string>
     <string name="viewport_cycle_mode">Cycle render mode</string>
     <string name="viewport_clear_bsp">Clear loaded BSP map</string>

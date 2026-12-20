@@ -54,7 +54,9 @@ public:
     void on_draw_frame();
 
     void set_move_input(float strafe_x, float forward_y) noexcept;
+    void set_vertical_input(float up_down_z) noexcept;
     void set_look_input(float yaw_delta, float pitch_delta) noexcept;
+    void set_speed_multiplier(float multiplier) noexcept;
     void set_show_grid(bool show) noexcept { show_grid_ = show; }
     void set_paused(bool paused) noexcept { paused_ = paused; }
     void set_render_mode(RenderMode mode) noexcept;
@@ -170,8 +172,10 @@ private:
     mutable std::mutex state_mutex_;
     float move_x_ = 0.0f;
     float move_y_ = 0.0f;
+    float move_z_ = 0.0f;
     float look_x_ = 0.0f;
     float look_y_ = 0.0f;
+    float speed_multiplier_ = 1.0f;
     RenderMode render_mode_ = RenderMode::Textured;
 
     bool pending_clear_bsp_ = false;

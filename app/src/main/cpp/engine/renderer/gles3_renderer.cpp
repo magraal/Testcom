@@ -575,10 +575,20 @@ void Gles3Renderer::set_move_input(float strafe_x, float forward_y) noexcept {
     move_y_ = std::clamp(forward_y, -1.0f, 1.0f);
 }
 
+void Gles3Renderer::set_vertical_input(float up_down_z) noexcept {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    move_z_ = std::clamp(up_down_z, -1.0f, 1.0f);
+}
+
 void Gles3Renderer::set_look_input(float yaw_delta, float pitch_delta) noexcept {
     std::lock_guard<std::mutex> lock(state_mutex_);
     look_x_ = std::clamp(yaw_delta, -1.0f, 1.0f);
     look_y_ = std::clamp(pitch_delta, -1.0f, 1.0f);
+}
+
+void Gles3Renderer::set_speed_multiplier(float multiplier) noexcept {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    speed_multiplier_ = std::clamp(multiplier, 0.25f, 8.0f);
 }
 
 void Gles3Renderer::set_render_mode(RenderMode mode) noexcept {
@@ -849,17 +859,33 @@ void Gles3Renderer::on_draw_frame() {
 
         if (!paused_) {
             time_sec_ += dt;
-            telemetry_.yaw_deg += look_x_ * 95.0f * dt;
-            telemetry_.pitch_deg = std::clamp(telemetry_.pitch_deg - look_y_ * 72.0f * dt, -75.0f, 75.0f);
-
-            const float yaw_rad = telemetry_.yaw_deg * kDegToRad;
-            const float sin_y = std::sin(yaw_rad);
-            const float cos_y = std::cos(yaw_rad);
-            const float move_speed = has_bsp ? std::clamp(bounds_radius * 0.65f, 6.5f, 36.0f) : 6.5f;
-
-            telemetry_.pos_x += (move_x_ * cos_y + move_y_ * sin_y) * move_speed * dt;
-            telemetry_.pos_z += (move_x_ * sin_y - move_y_ * cos_y) * move_speed * dt;
         }
+        // Spectator free-camera remains unrestricted even while scene animation is paused.
+        telemetry_.yaw_deg += look_x_ * 105.0f * dt;
+        while (telemetry_.yaw_deg > 180.0f) telemetry_.yaw_deg -= 360.0f;
+        while (telemetry_.yaw_deg <= -180.0f) telemetry_.yaw_deg += 360.0f;
+        // Dragging right joystick UP (look_y_ > 0) pitches camera UP cleanly.
+        telemetry_.pitch_deg = std::clamp(telemetry_.pitch_deg + look_y_ * 88.0f * dt, -89.0f, 89.0f);
+
+        const float yaw_rad = telemetry_.yaw_deg * kDegToRad;
+        const float pitch_rad = telemetry_.pitch_deg * kDegToRad;
+        const float sin_y = std::sin(yaw_rad);
+        const float cos_y = std::cos(yaw_rad);
+        const float sin_p = std::sin(pitch_rad);
+        const float cos_p = std::cos(pitch_rad);
+
+        const float base_speed = has_bsp ? std::clamp(bounds_radius * 0.65f, 6.5f, 36.0f) : 6.5f;
+        const float move_speed = base_speed * speed_multiplier_;
+
+        const float fwd_x = sin_y * cos_p;
+        const float fwd_y = sin_p;
+        const float fwd_z = -cos_y * cos_p;
+        const float right_x = cos_y;
+        const float right_z = sin_y;
+
+        telemetry_.pos_x += (right_x * move_x_ + fwd_x * move_y_) * move_speed * dt;
+        telemetry_.pos_y += (fwd_y * move_y_ + move_z_) * move_speed * dt;
+        telemetry_.pos_z += (right_z * move_x_ + fwd_z * move_y_) * move_speed * dt;
 
         pos_x = telemetry_.pos_x;
         pos_y = telemetry_.pos_y;
