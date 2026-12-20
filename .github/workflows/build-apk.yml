@@ -38,10 +38,32 @@ jobs:
         uses: android-actions/setup-android@v3
 
       - name: Install Android SDK 37, NDK, and CMake
+        id: sdk
         run: |
           { yes || true; } | sdkmanager --licenses > /dev/null
-          sdkmanager "ndk;27.2.12479018" "cmake;3.31.6" "build-tools;37.0.0" "platforms;android-37.0" || \
-            sdkmanager "ndk;27.2.12479018" "cmake;3.31.6" "build-tools;36.0.0" "platforms;android-36"
+          NDK_PKG="ndk;27.2.12479018"
+          CMAKE_VER="3.22.1"
+          if ! sdkmanager --list 2>/dev/null | grep -q "cmake;3.22.1"; then
+            FOUND_CMAKE=$(sdkmanager --list 2>/dev/null | grep -oE 'cmake;[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1 || true)
+            if [ -n "$FOUND_CMAKE" ]; then
+              CMAKE_VER="${FOUND_CMAKE#cmake;}"
+            fi
+          fi
+          CMAKE_PKG="cmake;${CMAKE_VER}"
+          NDK_VER="27.2.12479018"
+          if ! sdkmanager --list 2>/dev/null | grep -q "$NDK_PKG"; then
+            FOUND_NDK=$(sdkmanager --list 2>/dev/null | grep -oE 'ndk;27\.[0-9]+\.[0-9]+' | sort -V | tail -n 1 || true)
+            if [ -n "$FOUND_NDK" ]; then
+              NDK_PKG="$FOUND_NDK"
+              NDK_VER="${FOUND_NDK#ndk;}"
+            fi
+          fi
+          sdkmanager "$NDK_PKG" "$CMAKE_PKG" "build-tools;37.0.0" "platforms;android-37.0" || \
+            sdkmanager "$NDK_PKG" "$CMAKE_PKG" "build-tools;36.0.0" "platforms;android-37" || \
+            sdkmanager "$NDK_PKG" "$CMAKE_PKG"
+          echo "ndk_version=$NDK_VER" >> "$GITHUB_OUTPUT"
+          echo "cmake_version=$CMAKE_VER" >> "$GITHUB_OUTPUT"
+          echo "Using NDK=$NDK_VER CMake=$CMAKE_VER"
 
       - name: Ensure debug.keystore exists
         run: |
@@ -58,10 +80,7 @@ jobs:
           fi
 
       - name: Make Gradle wrapper executable
-        run: |
-          if [ -f gradlew ]; then
-            chmod +x gradlew
-          fi
+        run: chmod +x gradlew
 
       - name: Cache Gradle dependencies
         uses: actions/cache@v4
@@ -74,13 +93,7 @@ jobs:
             ${{ runner.os }}-gradle-
 
       - name: Run UE1 Binary & VFS unit tests
-        run: |
-          ./gradlew :app:testDebugUnitTest \
-            --no-daemon \
-            -PenableNdk=true \
-            -PabiFilters="${{ inputs.abis || 'arm64-v8a,armeabi-v7a' }}" \
-            -PndkVersion=27.2.12479018 \
-            -PcmakeVersion=3.31.6
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
 
       - name: Assemble Debug APK with native C++20 libraries
         if: ${{ (inputs.build_type || 'debug') == 'debug' }}
@@ -89,8 +102,8 @@ jobs:
             --no-daemon \
             -PenableNdk=true \
             -PabiFilters="${{ inputs.abis || 'arm64-v8a,armeabi-v7a' }}" \
-            -PndkVersion=27.2.12479018 \
-            -PcmakeVersion=3.31.6
+            -PndkVersion="${{ steps.sdk.outputs.ndk_version }}" \
+            -PcmakeVersion="${{ steps.sdk.outputs.cmake_version }}"
 
       - name: Assemble Release APK (requires keystore secrets)
         if: ${{ inputs.build_type == 'release' }}
@@ -107,8 +120,8 @@ jobs:
             --no-daemon \
             -PenableNdk=true \
             -PabiFilters="${{ inputs.abis || 'arm64-v8a,armeabi-v7a' }}" \
-            -PndkVersion=27.2.12479018 \
-            -PcmakeVersion=3.31.6
+            -PndkVersion="${{ steps.sdk.outputs.ndk_version }}" \
+            -PcmakeVersion="${{ steps.sdk.outputs.cmake_version }}"
 
       - name: Verify compiled native .so ABIs
         run: |

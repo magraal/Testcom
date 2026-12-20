@@ -7,6 +7,7 @@
 #include <EGL/egl.h>
 #include <android_native_app_glue.h>
 
+#include <cstdint>
 #include <string>
 
 namespace {

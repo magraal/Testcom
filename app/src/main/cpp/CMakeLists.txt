@@ -49,10 +49,12 @@ target_compile_options(enforcer_native PRIVATE
     $<$<CONFIG:Debug>:-O0 -g>
 )
 
-# Android 15+ 16KB ELF page-size alignment for arm64-v8a / Google Play readiness
-target_link_options(enforcer_native PRIVATE
-    -Wl,-z,max-page-size=16384
-)
+# Android 15+ 16KB ELF page-size alignment for 64-bit ABIs / Google Play readiness
+if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a" OR CMAKE_ANDROID_ARCH_ABI STREQUAL "x86_64")
+    target_link_options(enforcer_native PRIVATE
+        -Wl,-z,max-page-size=16384
+    )
+endif()
 
 find_library(log-lib log REQUIRED)
 find_library(android-lib android REQUIRED)

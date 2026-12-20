@@ -1,6 +1,7 @@
 #include "engine/ue1/ue1_package.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <sstream>
 
