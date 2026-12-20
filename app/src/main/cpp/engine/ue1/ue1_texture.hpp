@@ -23,14 +23,27 @@ struct Ue1Palette {
     std::vector<RgbaColor> colors; // typically 256 RGBA entries
 };
 
+struct Ue1MipLevel {
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+    std::vector<std::uint8_t> rgba_pixels; // width * height * 4 bytes
+};
+
 struct Ue1DecodedTexture {
     std::string name;
     std::string key;       // lowercase lookup key (e.g. "urban.brick01" or "local.brick01")
     std::int32_t width = 0;
     std::int32_t height = 0;
     bool masked = false;
+    bool no_smooth = false;
+    bool two_sided = false;
+    bool modulated = false;
+    bool translucent = false;
+    bool unlit = false;
+    std::uint32_t poly_flags = 0;
     std::uint8_t format = 0; // 0 = TEXF_P8
-    std::vector<std::uint8_t> rgba_pixels; // width * height * 4 bytes
+    std::vector<std::uint8_t> rgba_pixels; // base mip (width * height * 4 bytes)
+    std::vector<Ue1MipLevel> mip_levels;   // full decoded mipmap chain (level 0 = base)
 };
 
 /// Decodes a UE1 UPalette export into RGBA color entries.

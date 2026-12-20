@@ -73,6 +73,11 @@ private:
         std::int32_t width = 256;
         std::int32_t height = 256;
         bool masked = false;
+        bool no_smooth = false;
+        bool modulated = false;
+        bool translucent = false;
+        bool unlit = false;
+        bool two_sided = false;
     };
 
     struct GpuBspBatch {
@@ -88,6 +93,8 @@ private:
         bool translucent = false;
         bool two_sided = false;
         bool unlit = false;
+        bool modulated = false;
+        bool uvs_normalized = false;
     };
 
     static GLuint compile_shader(GLenum type, const char* source);
@@ -126,6 +133,7 @@ private:
     GLint bsp_alpha_loc_ = -1;
     GLint bsp_fog_end_loc_ = -1;
     GLint bsp_unlit_loc_ = -1;
+    GLint bsp_modulated_loc_ = -1;
 
     GLuint vao_grid_ = 0;
     GLuint vbo_grid_ = 0;
@@ -137,6 +145,7 @@ private:
 
     std::vector<GpuBspBatch> gpu_batches_;
     std::unordered_map<std::string, GpuTexture> gpu_textures_;
+    std::unordered_map<std::string, GpuTexture> gpu_textures_by_bare_name_;
     std::vector<Ue1DecodedTexture> texture_upload_queue_;
     std::size_t texture_upload_cursor_ = 0;
     std::unordered_set<std::string> failed_texture_keys_;

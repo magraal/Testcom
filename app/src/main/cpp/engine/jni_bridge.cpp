@@ -57,11 +57,25 @@ std::vector<enforcer::Ue1DecodedTexture> collect_bsp_textures(
     const std::vector<std::string>& ext_packages
 ) {
     std::vector<enforcer::Ue1DecodedTexture> all_textures;
+    std::unordered_set<std::string> seen_keys;
     if (map_pkg != nullptr) {
-        all_textures = enforcer::decode_all_p8_textures(map_bytes, *map_pkg, "local");
+        auto local = enforcer::decode_all_p8_textures(map_bytes, *map_pkg, "local");
+        for (auto& tex : local) {
+            if (seen_keys.insert(tex.key).second) {
+                all_textures.push_back(std::move(tex));
+            }
+        }
     }
 
-    for (const auto& pkg_name : ext_packages) {
+    std::unordered_set<std::string> visited_pkgs;
+    for (const auto& raw_pkg_name : ext_packages) {
+        std::string pkg_name = raw_pkg_name;
+        std::transform(pkg_name.begin(), pkg_name.end(), pkg_name.begin(), [](unsigned char c) {
+            return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+        });
+        if (pkg_name.empty() || pkg_name == "local" || !visited_pkgs.insert(pkg_name).second) {
+            continue;
+        }
         auto resolved = g_vfs.resolve("Textures/" + pkg_name + ".utx");
         if (!resolved.has_value()) {
             resolved = g_vfs.resolve_package(pkg_name);
@@ -76,9 +90,11 @@ std::vector<enforcer::Ue1DecodedTexture> collect_bsp_textures(
         if (!utx_pkg.parse(utx_bytes, resolved->virtual_path)) continue;
 
         auto decoded = enforcer::decode_all_p8_textures(utx_bytes, utx_pkg, pkg_name);
-        all_textures.insert(all_textures.end(),
-                            std::make_move_iterator(decoded.begin()),
-                            std::make_move_iterator(decoded.end()));
+        for (auto& tex : decoded) {
+            if (seen_keys.insert(tex.key).second) {
+                all_textures.push_back(std::move(tex));
+            }
+        }
     }
     return all_textures;
 }

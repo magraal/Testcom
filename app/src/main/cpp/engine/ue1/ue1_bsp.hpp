@@ -51,6 +51,8 @@ struct BspMaterialBatch {
     bool translucent = false;
     bool two_sided = false;
     bool unlit = false;
+    bool modulated = false;
+    bool uvs_normalized = false;
     std::vector<BspVertex> vertices; // triangle list (size % 3 == 0)
 };
 

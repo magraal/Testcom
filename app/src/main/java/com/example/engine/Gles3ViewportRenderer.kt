@@ -27,7 +27,12 @@ class Gles3ViewportRenderer(
         val id: Int,
         val width: Int,
         val height: Int,
-        val masked: Boolean
+        val masked: Boolean,
+        val noSmooth: Boolean = false,
+        val modulated: Boolean = false,
+        val translucent: Boolean = false,
+        val unlit: Boolean = false,
+        val twoSided: Boolean = false
     )
 
     private class GpuBspBatch(
@@ -41,7 +46,9 @@ class Gles3ViewportRenderer(
         val fallbackColor: FloatArray,
         val masked: Boolean,
         val translucent: Boolean,
-        val unlit: Boolean
+        val unlit: Boolean,
+        val modulated: Boolean,
+        val uvsNormalized: Boolean
     )
 
     @Volatile private var moveX = 0f
@@ -71,6 +78,7 @@ class Gles3ViewportRenderer(
     private var bspAlphaLoc = -1
     private var bspFogEndLoc = -1
     private var bspUnlitLoc = -1
+    private var bspModulatedLoc = -1
 
     private var gridVao = 0
     private var gridVbo = 0
@@ -81,6 +89,7 @@ class Gles3ViewportRenderer(
 
     private val gpuBatches = ArrayList<GpuBspBatch>()
     private val gpuTextures = LinkedHashMap<String, GpuTexture>()
+    private val gpuTexturesByBareName = LinkedHashMap<String, GpuTexture>()
     private var textureUploadQueue: List<Ue1DecodedTexture> = emptyList()
     private var textureUploadCursor = 0
     private val failedTextureKeys = HashSet<String>()
@@ -212,6 +221,7 @@ class Gles3ViewportRenderer(
         // EGL context was recreated; drop stale GL handles without freeing on dead context.
         gpuBatches.clear()
         gpuTextures.clear()
+        gpuTexturesByBareName.clear()
         textureUploadQueue = emptyList()
         textureUploadCursor = 0
         failedTextureKeys.clear()
@@ -243,6 +253,7 @@ class Gles3ViewportRenderer(
             bspAlphaLoc = GLES30.glGetUniformLocation(bspProgram, "uAlpha")
             bspFogEndLoc = GLES30.glGetUniformLocation(bspProgram, "uFogEnd")
             bspUnlitLoc = GLES30.glGetUniformLocation(bspProgram, "uUnlit")
+            bspModulatedLoc = GLES30.glGetUniformLocation(bspProgram, "uModulated")
         }
 
         buildBuffers()
@@ -345,6 +356,12 @@ class Gles3ViewportRenderer(
         // Clear any stale GL error before uploading this texture.
         while (GLES30.glGetError() != GLES30.GL_NO_ERROR) {}
 
+        val mipChain = if (tex.mipLevels.isNotEmpty()) {
+            tex.mipLevels
+        } else {
+            listOf(Ue1MipLevel(w, h, tex.rgbaPixels))
+        }
+
         val texIdBuf = IntArray(1)
         GLES30.glGenTextures(1, texIdBuf, 0)
         val texId = texIdBuf[0]
@@ -354,31 +371,68 @@ class Gles3ViewportRenderer(
             return false
         }
 
-        val pixelBuf = ByteBuffer.allocateDirect(expected)
-            .order(ByteOrder.nativeOrder())
-            .put(tex.rgbaPixels, 0, expected)
-        pixelBuf.position(0)
-
         GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_REPEAT)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexImage2D(
-            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0,
-            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixelBuf
-        )
-        val err = GLES30.glGetError()
-        if (err != GLES30.GL_NO_ERROR) {
+        if (tex.noSmooth) {
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST_MIPMAP_NEAREST)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        } else {
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        }
+
+        var uploadedLevels = 0
+        for ((levelIdx, mip) in mipChain.withIndex()) {
+            val mw = mip.width
+            val mh = mip.height
+            val mPixels = mw.toLong() * mh.toLong()
+            val mExpectedLong = mPixels * 4L
+            if (mw <= 0 || mh <= 0 || mw > MAX_TEX_DIM || mh > MAX_TEX_DIM ||
+                mPixels <= 0L || mExpectedLong > mip.rgbaPixels.size.toLong()
+            ) {
+                if (levelIdx == 0) break else continue
+            }
+            val mExpected = mExpectedLong.toInt()
+            val pixelBuf = ByteBuffer.allocateDirect(mExpected)
+                .order(ByteOrder.nativeOrder())
+                .put(mip.rgbaPixels, 0, mExpected)
+            pixelBuf.position(0)
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, levelIdx, GLES30.GL_RGBA8, mw, mh, 0,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixelBuf
+            )
+            val err = GLES30.glGetError()
+            if (err != GLES30.GL_NO_ERROR) {
+                if (levelIdx == 0) {
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+                    texIdBuf[0] = texId
+                    GLES30.glDeleteTextures(1, texIdBuf, 0)
+                    failedTextureKeys += tex.key
+                    logTextureWarningThrottled(0, tex.key, "glTexImage2D_error_$err")
+                    return false
+                }
+                break
+            }
+            uploadedLevels++
+        }
+
+        if (uploadedLevels == 0) {
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
             texIdBuf[0] = texId
             GLES30.glDeleteTextures(1, texIdBuf, 0)
             failedTextureKeys += tex.key
-            logTextureWarningThrottled(0, tex.key, "glTexImage2D_error_$err")
+            logTextureWarningThrottled(0, tex.key, "no_valid_mips")
             return false
         }
-        GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_BASE_LEVEL, 0)
+        if (uploadedLevels == 1) {
+            GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+        } else {
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAX_LEVEL, uploadedLevels - 1)
+        }
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
 
         gpuTextures[tex.key]?.let { prev ->
@@ -387,7 +441,22 @@ class Gles3ViewportRenderer(
                 GLES30.glDeleteTextures(1, texIdBuf, 0)
             }
         }
-        gpuTextures[tex.key] = GpuTexture(texId, w, h, tex.masked)
+        val gpuTex = GpuTexture(
+            id = texId,
+            width = w,
+            height = h,
+            masked = tex.masked,
+            noSmooth = tex.noSmooth,
+            modulated = tex.modulated,
+            translucent = tex.translucent,
+            unlit = tex.unlit,
+            twoSided = tex.twoSided
+        )
+        gpuTextures[tex.key] = gpuTex
+        val bare = tex.key.substringAfterLast('.')
+        if (bare.isNotEmpty() && !gpuTexturesByBareName.containsKey(bare)) {
+            gpuTexturesByBareName[bare] = gpuTex
+        }
         return true
     }
 
@@ -417,6 +486,7 @@ class Gles3ViewportRenderer(
             if (t.id != 0) { idBuf[0] = t.id; GLES30.glDeleteTextures(1, idBuf, 0) }
         }
         gpuTextures.clear()
+        gpuTexturesByBareName.clear()
         textureUploadQueue = emptyList()
         textureUploadCursor = 0
         failedTextureKeys.clear()
@@ -481,7 +551,9 @@ class Gles3ViewportRenderer(
                 fallbackColor = fallback,
                 masked = batch.masked,
                 translucent = batch.translucent,
-                unlit = batch.unlit
+                unlit = batch.unlit,
+                modulated = batch.modulated,
+                uvsNormalized = batch.uvsNormalized
             )
         }
 
@@ -597,18 +669,34 @@ class Gles3ViewportRenderer(
                 GLES30.glUniform1f(bspFogEndLoc, zFar)
 
                 GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                fun resolveGpuTex(key: String): GpuTexture? {
+                    if (key == "__untextured__" || key.isEmpty()) return null
+                    gpuTextures[key]?.let { return it }
+                    val bare = key.substringAfterLast('.')
+                    return if (bare.isNotEmpty()) gpuTexturesByBareName[bare] else null
+                }
+
                 fun drawBatch(batchIdx: Int, b: GpuBspBatch) {
                     if (b.vao == 0 || b.vertexCount < 3) return
-                    val tex = gpuTextures[b.textureKey]
+                    val tex = resolveGpuTex(b.textureKey)
+                    val isModulated = b.modulated || (tex?.modulated == true)
+                    val isTranslucent = !isModulated && (b.translucent || (tex?.translucent == true))
+                    val isUnlit = b.unlit || (tex?.unlit == true)
+                    val isMasked = b.masked || (tex?.masked == true)
+
                     if (mode == RenderMode.TEXTURED && tex != null && tex.id != 0) {
                         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex.id)
                         GLES30.glUniform1i(bspUseTexLoc, 1)
-                        GLES30.glUniform2f(
-                            bspUvScaleLoc,
-                            256f / max(1, tex.width),
-                            256f / max(1, tex.height)
-                        )
-                        GLES30.glUniform1i(bspMaskedLoc, if (b.masked || tex.masked) 1 else 0)
+                        if (b.uvsNormalized) {
+                            GLES30.glUniform2f(bspUvScaleLoc, 1f, 1f)
+                        } else {
+                            GLES30.glUniform2f(
+                                bspUvScaleLoc,
+                                256f / max(1, tex.width),
+                                256f / max(1, tex.height)
+                            )
+                        }
+                        GLES30.glUniform1i(bspMaskedLoc, if (isMasked) 1 else 0)
                     } else {
                         if (mode == RenderMode.TEXTURED &&
                             textureUploadQueue.isEmpty() &&
@@ -628,24 +716,40 @@ class Gles3ViewportRenderer(
                         b.fallbackColor[1],
                         b.fallbackColor[2]
                     )
-                    GLES30.glUniform1f(bspAlphaLoc, if (b.translucent) 0.68f else 1f)
-                    GLES30.glUniform1i(bspUnlitLoc, if (b.unlit) 1 else 0)
+                    GLES30.glUniform1f(bspAlphaLoc, if (isTranslucent) 0.68f else 1f)
+                    GLES30.glUniform1i(bspUnlitLoc, if (isUnlit) 1 else 0)
+                    GLES30.glUniform1i(bspModulatedLoc, if (isModulated) 1 else 0)
 
                     GLES30.glBindVertexArray(b.vao)
                     GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, b.vertexCount)
                 }
 
                 // Pass 1: opaque and alpha-masked geometry
+                GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
                 for (i in gpuBatches.indices) {
                     val b = gpuBatches[i]
-                    if (!b.translucent) drawBatch(i, b)
+                    val tex = resolveGpuTex(b.textureKey)
+                    val isMod = b.modulated || (tex?.modulated == true)
+                    val isTrans = !isMod && (b.translucent || (tex?.translucent == true))
+                    if (!isMod && !isTrans) drawBatch(i, b)
                 }
                 // Pass 2: translucent surfaces with depth writes disabled
                 GLES30.glDepthMask(false)
                 for (i in gpuBatches.indices) {
                     val b = gpuBatches[i]
-                    if (b.translucent) drawBatch(i, b)
+                    val tex = resolveGpuTex(b.textureKey)
+                    val isMod = b.modulated || (tex?.modulated == true)
+                    val isTrans = !isMod && (b.translucent || (tex?.translucent == true))
+                    if (isTrans) drawBatch(i, b)
                 }
+                // Pass 3: modulated surfaces (PF_Modulated -> DST*SRC)
+                GLES30.glBlendFunc(GLES30.GL_DST_COLOR, GLES30.GL_SRC_COLOR)
+                for (i in gpuBatches.indices) {
+                    val b = gpuBatches[i]
+                    val tex = resolveGpuTex(b.textureKey)
+                    if (b.modulated || (tex?.modulated == true)) drawBatch(i, b)
+                }
+                GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
                 GLES30.glDepthMask(true)
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
             }
@@ -919,6 +1023,7 @@ uniform int uMasked;
 uniform float uAlpha;
 uniform float uFogEnd;
 uniform int uUnlit;
+uniform int uModulated;
 out vec4 fragColor;
 void main() {
     vec3 albedo = uBaseColor;
@@ -931,13 +1036,19 @@ void main() {
         albedo = texSample.rgb;
         alpha = uAlpha * (uMasked != 0 ? 1.0 : texSample.a);
     }
+    vec3 fogColor = vec3(0.039, 0.059, 0.078);
+    float fogFactor = clamp((vDepth - uFogEnd * 0.35) / max(1.0, uFogEnd * 0.65), 0.0, 0.72);
+    if (uModulated != 0) {
+        // PF_Modulated blends with DST*SRC; neutral 0.5 gray acts as identity under distance fog.
+        fragColor = vec4(mix(albedo, vec3(0.5), fogFactor), 1.0);
+        return;
+    }
     vec3 n = normalize(vNormal);
     vec3 l = normalize(uLightDir);
     float ndotl = abs(dot(n, l));
-    float shade = (uUnlit != 0) ? 1.0 : (0.42 + 0.58 * ndotl);
+    float hemi = 0.5 + 0.5 * n.y;
+    float shade = (uUnlit != 0) ? 1.0 : (0.38 + 0.44 * ndotl + 0.18 * hemi);
     vec3 lit = albedo * shade;
-    vec3 fogColor = vec3(0.039, 0.059, 0.078);
-    float fogFactor = clamp((vDepth - uFogEnd * 0.35) / max(1.0, uFogEnd * 0.65), 0.0, 0.72);
     fragColor = vec4(mix(lit, fogColor, fogFactor), alpha);
 }"""
     }

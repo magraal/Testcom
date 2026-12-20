@@ -14,6 +14,11 @@ namespace {
 
 constexpr std::uint8_t kTexFormatP8 = 0;
 constexpr std::uint32_t kPfMasked = 0x00000002U;
+constexpr std::uint32_t kPfTranslucent = 0x00000004U;
+constexpr std::uint32_t kPfModulated = 0x00000040U;
+constexpr std::uint32_t kPfTwoSided = 0x00000100U;
+constexpr std::uint32_t kPfNoSmooth = 0x00000800U;
+constexpr std::uint32_t kPfUnlit = 0x00400000U;
 constexpr std::int32_t kMaxTexDim = 2048;
 constexpr int kMaxDecodeWarnPerPkg = 16;
 
@@ -68,9 +73,10 @@ bool skip_tagged_props_and_extract_texture_meta(
     const Ue1Package& pkg,
     TextureTagMeta* meta_out
 ) {
-    for (int iter = 0; iter < 256; ++iter) {
+    for (int iter = 0; iter < 4096; ++iter) {
         std::int32_t name_idx = 0;
         if (!reader.read_compact_index(name_idx)) return false;
+        if (name_idx < 0 || static_cast<std::size_t>(name_idx) >= pkg.names().size()) return false;
         const std::string prop_name = pkg.resolve_name(name_idx);
         if (prop_name == "None") return true;
 
@@ -83,6 +89,7 @@ bool skip_tagged_props_and_extract_texture_meta(
         if (type == 10) {
             std::int32_t struct_idx = 0;
             if (!reader.read_compact_index(struct_idx)) return false;
+            if (struct_idx < 0 || static_cast<std::size_t>(struct_idx) >= pkg.names().size()) return false;
         }
 
         std::uint32_t size = 0;
@@ -116,8 +123,14 @@ bool skip_tagged_props_and_extract_texture_meta(
         }
 
         if (type == 3) {
-            if (meta_out && to_lower_ascii(prop_name) == "bmasked" && array_flag) {
-                meta_out->poly_flags |= kPfMasked;
+            if (meta_out && array_flag) {
+                const std::string lower = to_lower_ascii(prop_name);
+                if (lower == "bmasked") meta_out->poly_flags |= kPfMasked;
+                else if (lower == "bnosmooth") meta_out->poly_flags |= kPfNoSmooth;
+                else if (lower == "btwosided") meta_out->poly_flags |= kPfTwoSided;
+                else if (lower == "bmodulated") meta_out->poly_flags |= kPfModulated;
+                else if (lower == "btransparent" || lower == "balphatexture") meta_out->poly_flags |= kPfTranslucent;
+                else if (lower == "bunlit") meta_out->poly_flags |= kPfUnlit;
             }
             continue;
         }
@@ -217,9 +230,42 @@ bool decode_ue1_p8_texture(
         return false;
     }
 
-    // Decode largest valid mip level (mip 0)
-    std::vector<std::uint8_t> indices;
-    std::int32_t width = 0, height = 0;
+    const Ue1Palette* pal = nullptr;
+    if (meta.palette_ref > 0) {
+        if (const auto it = local_palettes.find(meta.palette_ref); it != local_palettes.end()) {
+            pal = &it->second;
+        }
+    }
+    if (!pal) {
+        const std::string lower_tex = to_lower_ascii(exp.object_name);
+        if (!lower_tex.empty()) {
+            for (const auto& [_, candidate] : local_palettes) {
+                const std::string lower_pal = to_lower_ascii(candidate.name);
+                if (lower_pal == lower_tex ||
+                    lower_pal.rfind(lower_tex, 0) == 0 ||
+                    lower_tex.rfind(lower_pal, 0) == 0) {
+                    pal = &candidate;
+                    break;
+                }
+            }
+        }
+    }
+    if (!pal && !local_palettes.empty()) {
+        pal = &local_palettes.begin()->second;
+    }
+
+    const bool masked = (meta.poly_flags & kPfMasked) != 0;
+    const bool no_smooth = (meta.poly_flags & kPfNoSmooth) != 0;
+    const bool two_sided = (meta.poly_flags & kPfTwoSided) != 0;
+    const bool modulated = (meta.poly_flags & kPfModulated) != 0;
+    const bool translucent = (meta.poly_flags & kPfTranslucent) != 0;
+    const bool unlit = (meta.poly_flags & kPfUnlit) != 0;
+
+    std::vector<Ue1MipLevel> mip_levels;
+    mip_levels.reserve(static_cast<std::size_t>(mip_count));
+    std::int32_t prev_w = std::numeric_limits<std::int32_t>::max();
+    std::int32_t prev_h = std::numeric_limits<std::int32_t>::max();
+
     for (int m = 0; m < mip_count; ++m) {
         if (pkg.header().package_version >= 63) {
             std::uint32_t lazy_offset = 0;
@@ -246,64 +292,62 @@ bool decode_ue1_p8_texture(
             out_error = "Truncated mipmap dimensions.";
             return false;
         }
-        if (m == 0) {
-            indices = std::move(mip_bytes);
-            width = u_sz > 0 ? u_sz : meta.u_size;
-            height = v_sz > 0 ? v_sz : meta.v_size;
+
+        const std::int32_t mw = u_sz > 0 ? u_sz : (m == 0 ? meta.u_size : 0);
+        const std::int32_t mh = v_sz > 0 ? v_sz : (m == 0 ? meta.v_size : 0);
+        if (mw <= 0 || mh <= 0 || mw > kMaxTexDim || mh > kMaxTexDim) {
+            continue;
+        }
+        const std::size_t w_sz = static_cast<std::size_t>(mw);
+        const std::size_t h_sz = static_cast<std::size_t>(mh);
+        if (w_sz > std::numeric_limits<std::size_t>::max() / h_sz) continue;
+        const std::size_t pixel_count = w_sz * h_sz;
+        if (pixel_count > std::numeric_limits<std::size_t>::max() / 4U) continue;
+        if (mip_bytes.size() < pixel_count) continue;
+
+        if (mip_levels.empty() ||
+            (mw == std::max<std::int32_t>(1, prev_w / 2) &&
+             mh == std::max<std::int32_t>(1, prev_h / 2))) {
+            Ue1MipLevel level;
+            level.width = mw;
+            level.height = mh;
+            level.rgba_pixels.resize(pixel_count * 4U);
+            for (std::size_t i = 0; i < pixel_count; ++i) {
+                const std::uint8_t idx = mip_bytes[i];
+                RgbaColor c{idx, idx, idx, static_cast<std::uint8_t>((masked && idx == 0) ? 0 : 255)};
+                if (pal && idx < pal->colors.size()) {
+                    c = pal->colors[idx];
+                    c.a = (masked && idx == 0) ? 0 : 255;
+                }
+                level.rgba_pixels[i * 4U + 0] = c.r;
+                level.rgba_pixels[i * 4U + 1] = c.g;
+                level.rgba_pixels[i * 4U + 2] = c.b;
+                level.rgba_pixels[i * 4U + 3] = c.a;
+            }
+            mip_levels.push_back(std::move(level));
+            prev_w = mw;
+            prev_h = mh;
         }
     }
 
-    if (width <= 0 || height <= 0 || width > kMaxTexDim || height > kMaxTexDim) {
-        out_error = "Unsupported texture dimensions.";
-        return false;
-    }
-    const std::size_t w_sz = static_cast<std::size_t>(width);
-    const std::size_t h_sz = static_cast<std::size_t>(height);
-    if (w_sz > std::numeric_limits<std::size_t>::max() / h_sz) {
-        out_error = "Texture dimensions overflow.";
-        return false;
-    }
-    const std::size_t pixel_count = w_sz * h_sz;
-    if (pixel_count > std::numeric_limits<std::size_t>::max() / 4U) {
-        out_error = "RGBA buffer size overflow.";
-        return false;
-    }
-    if (indices.empty() || indices.size() < pixel_count) {
-        out_error = "Mip0 pixel buffer missing or smaller than width*height.";
+    if (mip_levels.empty()) {
+        out_error = "No valid mipmap levels decoded (missing/empty pixel buffer or bad dimensions).";
         return false;
     }
 
-    const Ue1Palette* pal = nullptr;
-    if (meta.palette_ref > 0) {
-        if (const auto it = local_palettes.find(meta.palette_ref); it != local_palettes.end()) {
-            pal = &it->second;
-        }
-    }
-    if (!pal && !local_palettes.empty()) {
-        pal = &local_palettes.begin()->second;
-    }
-
-    const bool masked = (meta.poly_flags & kPfMasked) != 0;
     out_texture.name = exp.object_name;
-    out_texture.width = width;
-    out_texture.height = height;
+    out_texture.width = mip_levels[0].width;
+    out_texture.height = mip_levels[0].height;
     out_texture.format = meta.format;
     out_texture.masked = masked;
-    out_texture.rgba_pixels.resize(pixel_count * 4);
-
-    for (std::size_t i = 0; i < pixel_count; ++i) {
-        const std::uint8_t idx = indices[i];
-        RgbaColor c{idx, idx, idx, static_cast<std::uint8_t>((masked && idx == 0) ? 0 : 255)};
-        if (pal && idx < pal->colors.size()) {
-            c = pal->colors[idx];
-            c.a = (masked && idx == 0) ? 0 : 255;
-        }
-        out_texture.rgba_pixels[i * 4 + 0] = c.r;
-        out_texture.rgba_pixels[i * 4 + 1] = c.g;
-        out_texture.rgba_pixels[i * 4 + 2] = c.b;
-        out_texture.rgba_pixels[i * 4 + 3] = c.a;
-    }
-
+    out_texture.no_smooth = no_smooth;
+    out_texture.two_sided = two_sided;
+    out_texture.modulated = modulated;
+    out_texture.translucent = translucent;
+    out_texture.unlit = unlit;
+    out_texture.poly_flags = meta.poly_flags;
+    out_texture.rgba_pixels = mip_levels[0].rgba_pixels;
+    out_texture.mip_levels = std::move(mip_levels);
     return true;
 }
 

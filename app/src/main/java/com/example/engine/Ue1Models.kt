@@ -124,7 +124,9 @@ data class BspMaterialBatch(
     val twoSided: Boolean,
     /** Interleaved triangle vertices: x, y, z, nx, ny, nz, u, v (8 floats per vertex). */
     val interleavedVertices: FloatArray,
-    val unlit: Boolean = false
+    val unlit: Boolean = false,
+    val modulated: Boolean = false,
+    val uvsNormalized: Boolean = false
 ) {
     val vertexCount: Int get() = interleavedVertices.size / 8
     val triangleCount: Int get() = vertexCount / 3
@@ -139,6 +141,8 @@ data class BspMaterialBatch(
             translucent == other.translucent &&
             twoSided == other.twoSided &&
             unlit == other.unlit &&
+            modulated == other.modulated &&
+            uvsNormalized == other.uvsNormalized &&
             interleavedVertices.contentEquals(other.interleavedVertices)
     }
 
@@ -147,6 +151,8 @@ data class BspMaterialBatch(
         result = 31 * result + textureRef
         result = 31 * result + polyFlags.hashCode()
         result = 31 * result + unlit.hashCode()
+        result = 31 * result + modulated.hashCode()
+        result = 31 * result + uvsNormalized.hashCode()
         result = 31 * result + interleavedVertices.contentHashCode()
         return result
     }
@@ -194,6 +200,27 @@ data class Ue1Palette(
     override fun hashCode(): Int = 31 * name.hashCode() + rgbaBytes.contentHashCode()
 }
 
+data class Ue1MipLevel(
+    val width: Int,
+    val height: Int,
+    val rgbaPixels: ByteArray
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is Ue1MipLevel) return false
+        return width == other.width &&
+            height == other.height &&
+            rgbaPixels.contentEquals(other.rgbaPixels)
+    }
+
+    override fun hashCode(): Int {
+        var result = width
+        result = 31 * result + height
+        result = 31 * result + rgbaPixels.contentHashCode()
+        return result
+    }
+}
+
 data class Ue1DecodedTexture(
     val name: String,
     val key: String,
@@ -202,7 +229,14 @@ data class Ue1DecodedTexture(
     val masked: Boolean,
     val format: Int,
     val rgbaPixels: ByteArray,
-    val paletteName: String = ""
+    val paletteName: String = "",
+    val noSmooth: Boolean = false,
+    val twoSided: Boolean = false,
+    val modulated: Boolean = false,
+    val translucent: Boolean = false,
+    val unlit: Boolean = false,
+    val polyFlags: UInt = 0u,
+    val mipLevels: List<Ue1MipLevel> = emptyList()
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -212,15 +246,24 @@ data class Ue1DecodedTexture(
             width == other.width &&
             height == other.height &&
             masked == other.masked &&
+            noSmooth == other.noSmooth &&
+            twoSided == other.twoSided &&
+            modulated == other.modulated &&
+            translucent == other.translucent &&
+            unlit == other.unlit &&
+            polyFlags == other.polyFlags &&
             format == other.format &&
-            rgbaPixels.contentEquals(other.rgbaPixels)
+            rgbaPixels.contentEquals(other.rgbaPixels) &&
+            mipLevels == other.mipLevels
     }
 
     override fun hashCode(): Int {
         var result = key.hashCode()
         result = 31 * result + width
         result = 31 * result + height
+        result = 31 * result + polyFlags.hashCode()
         result = 31 * result + rgbaPixels.contentHashCode()
+        result = 31 * result + mipLevels.hashCode()
         return result
     }
 }

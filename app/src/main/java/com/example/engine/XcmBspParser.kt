@@ -20,6 +20,7 @@ object XcmBspParser {
     const val XCM1_MAGIC: UInt = 0x314D4358u // "XCM1" little-endian
     const val XCM_FLAG_UE_Z_UP: UInt = 0x00000001u
     private const val RF_HAS_STACK = 0x02000000u
+    internal const val PF_MODULATED = 0x00000040u
     internal const val PF_UNLIT = 0x00400000u
 
     private enum class TransOwnerMode { NONE, PREFIX, SUFFIX }
@@ -218,29 +219,41 @@ object XcmBspParser {
         mapBytes: ByteArray,
         result: XcmParseResult
     ): List<Ue1DecodedTexture> {
-        val allTextures = ArrayList<Ue1DecodedTexture>()
+        val byKey = LinkedHashMap<String, Ue1DecodedTexture>()
         result.packageReport?.let { pkg ->
             if (pkg.valid) {
-                allTextures += Ue1TextureDecoder.decodeAllP8Textures(mapBytes, pkg, "local")
-            }
-        }
-        for (pkgName in result.referencedPackages) {
-            val utxEntry = vfs.resolve("Textures/$pkgName.utx")
-                ?: vfs.resolve("$pkgName.utx")
-                ?: continue
-            runCatching {
-                val utxBytes = vfs.readEntryBytes(context, utxEntry)
-                val utxReport = Ue1PackageParser.parseBytes(utxBytes, utxEntry.virtualPath)
-                if (utxReport.valid) {
-                    allTextures += Ue1TextureDecoder.decodeAllP8Textures(
-                        rawBytes = utxBytes,
-                        pkg = utxReport,
-                        packagePrefix = pkgName
-                    )
+                for (tex in Ue1TextureDecoder.decodeAllP8Textures(mapBytes, pkg, "local")) {
+                    byKey.putIfAbsent(tex.key, tex)
                 }
             }
         }
-        return allTextures
+        val visitedPkgs = HashSet<String>()
+        for (rawPkgName in result.referencedPackages) {
+            val pkgName = rawPkgName.trim().lowercase(Locale.ROOT)
+            if (pkgName.isEmpty() || pkgName == "local" || !visitedPkgs.add(pkgName)) continue
+            val pkgEntry = vfs.resolve("Textures/$pkgName.utx")
+                ?: vfs.resolve("$pkgName.utx")
+                ?: vfs.resolve("System/$pkgName.u")
+                ?: vfs.resolve("$pkgName.u")
+                ?: vfs.resolve("Maps/$pkgName.xcm")
+                ?: vfs.resolve("Maps/$pkgName.unr")
+                ?: continue
+            runCatching {
+                val pkgBytes = vfs.readEntryBytes(context, pkgEntry)
+                val pkgReport = Ue1PackageParser.parseBytes(pkgBytes, pkgEntry.virtualPath)
+                if (pkgReport.valid) {
+                    val decoded = Ue1TextureDecoder.decodeAllP8Textures(
+                        rawBytes = pkgBytes,
+                        pkg = pkgReport,
+                        packagePrefix = pkgName
+                    )
+                    for (tex in decoded) {
+                        byKey.putIfAbsent(tex.key, tex)
+                    }
+                }
+            }
+        }
+        return byKey.values.toList()
     }
 
     private fun findCandidateModelExports(pkg: Ue1PackageReport): List<Ue1ExportEntry> =
@@ -559,7 +572,9 @@ object XcmBspParser {
                     masked = (surf.polyFlags and Ue1BspParser.PF_MASKED) != 0u,
                     translucent = (surf.polyFlags and Ue1BspParser.PF_TRANSLUCENT) != 0u,
                     twoSided = (surf.polyFlags and Ue1BspParser.PF_TWO_SIDED) != 0u,
-                    unlit = (surf.polyFlags and PF_UNLIT) != 0u
+                    unlit = (surf.polyFlags and PF_UNLIT) != 0u,
+                    modulated = (surf.polyFlags and PF_MODULATED) != 0u,
+                    uvsNormalized = false
                 )
             }
 
@@ -701,7 +716,9 @@ object XcmBspParser {
                             masked = (polyFlags and Ue1BspParser.PF_MASKED) != 0u,
                             translucent = (polyFlags and Ue1BspParser.PF_TRANSLUCENT) != 0u,
                             twoSided = (polyFlags and Ue1BspParser.PF_TWO_SIDED) != 0u,
-                            unlit = (polyFlags and PF_UNLIT) != 0u
+                            unlit = (polyFlags and PF_UNLIT) != 0u,
+                            modulated = (polyFlags and PF_MODULATED) != 0u,
+                            uvsNormalized = false
                         )
                     }
 
@@ -873,7 +890,9 @@ object XcmBspParser {
                     masked = (combinedFlags and Ue1BspParser.PF_MASKED) != 0u,
                     translucent = (combinedFlags and Ue1BspParser.PF_TRANSLUCENT) != 0u,
                     twoSided = (combinedFlags and Ue1BspParser.PF_TWO_SIDED) != 0u,
-                    unlit = (combinedFlags and PF_UNLIT) != 0u
+                    unlit = (combinedFlags and PF_UNLIT) != 0u,
+                    modulated = (combinedFlags and PF_MODULATED) != 0u,
+                    uvsNormalized = true
                 )
             }
 
@@ -1053,6 +1072,8 @@ object XcmBspParser {
         val translucent: Boolean,
         val twoSided: Boolean,
         val unlit: Boolean,
+        val modulated: Boolean = false,
+        val uvsNormalized: Boolean = false,
         var data: FloatArray = FloatArray(192),
         var size: Int = 0
     ) {
@@ -1086,7 +1107,9 @@ object XcmBspParser {
             translucent = translucent,
             twoSided = twoSided,
             interleavedVertices = data.copyOf(size),
-            unlit = unlit
+            unlit = unlit,
+            modulated = modulated,
+            uvsNormalized = uvsNormalized
         )
     }
 }

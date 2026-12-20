@@ -22,6 +22,7 @@ constexpr std::uint32_t kRfHasStack = 0x02000000U;
 constexpr std::uint32_t kPfInvisible = 0x00000001U;
 constexpr std::uint32_t kPfMasked = 0x00000002U;
 constexpr std::uint32_t kPfTranslucent = 0x00000004U;
+constexpr std::uint32_t kPfModulated = 0x00000040U;
 constexpr std::uint32_t kPfTwoSided = 0x00000100U;
 constexpr std::uint32_t kPfUnlit = 0x00400000U;
 
@@ -565,6 +566,8 @@ bool XcmBspParser::try_decode_umodel_profile(
             batch.translucent = (surf.poly_flags & kPfTranslucent) != 0;
             batch.two_sided = (surf.poly_flags & kPfTwoSided) != 0;
             batch.unlit = (surf.poly_flags & kPfUnlit) != 0;
+            batch.modulated = (surf.poly_flags & kPfModulated) != 0;
+            batch.uvs_normalized = false;
             out_scene.batches.push_back(std::move(batch));
         }
 
@@ -795,6 +798,8 @@ bool XcmBspParser::extract_ue1_polys(
                     batch.translucent = (poly_flags & kPfTranslucent) != 0;
                     batch.two_sided = (poly_flags & kPfTwoSided) != 0;
                     batch.unlit = (poly_flags & kPfUnlit) != 0;
+                    batch.modulated = (poly_flags & kPfModulated) != 0;
+                    batch.uvs_normalized = false;
                     attempt.batches.push_back(std::move(batch));
                 }
 
@@ -978,6 +983,8 @@ bool XcmBspParser::parse_xcm1_standalone(
             batch.translucent = (combined_flags & kPfTranslucent) != 0;
             batch.two_sided = (combined_flags & kPfTwoSided) != 0;
             batch.unlit = (combined_flags & kPfUnlit) != 0;
+            batch.modulated = (combined_flags & kPfModulated) != 0;
+            batch.uvs_normalized = true;
             out_scene.batches.push_back(std::move(batch));
         }
 

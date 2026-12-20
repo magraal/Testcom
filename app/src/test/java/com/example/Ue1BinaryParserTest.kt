@@ -1048,6 +1048,146 @@ class Ue1BinaryParserTest {
         assertEquals(2, res.scene!!.triangleCount)
     }
 
+    @Test
+    fun decodesMultiLevelUTextureMipmapsAndMaterialFlags() {
+        val names = listOf("None", "bMasked", "bNoSmooth", "bTwoSided", "bModulated", "Palette")
+        val pkg = com.example.engine.Ue1PackageReport(
+            valid = true,
+            fileLabel = "Urban.utx",
+            packageVersion = 69,
+            names = names.mapIndexed { i, n -> com.example.engine.Ue1NameEntry(i, n, 0u) }
+        )
+        val palette = com.example.engine.Ue1Palette(
+            name = "WallPal",
+            rgbaBytes = byteArrayOf(
+                0, 0, 0, 0,             // index 0 (transparent when masked)
+                200.toByte(), 80, 40, 255.toByte(), // index 1 (warm rust)
+                40, 140.toByte(), 220.toByte(), 255.toByte() // index 2 (steel blue)
+            )
+        )
+        val texPayload = ByteArrayBuilder().apply {
+            // bMasked = true (type 3, bool true = arrayFlag 0x80)
+            writeCompactIndex(1); writeU8(0x83)
+            // bNoSmooth = true
+            writeCompactIndex(2); writeU8(0x83)
+            // bTwoSided = true
+            writeCompactIndex(3); writeU8(0x83)
+            // bModulated = true
+            writeCompactIndex(4); writeU8(0x83)
+            // Palette = export ref 1 (type 5 = ObjectProperty, sizeType 0 = 1 byte)
+            writeCompactIndex(5); writeU8(0x05); writeCompactIndex(1)
+            // Terminator "None"
+            writeCompactIndex(0)
+
+            // 3 mip levels: 4x4, 2x2, 1x1
+            writeCompactIndex(3)
+            // Mip 0: 4x4
+            writeU32(0u)
+            writeCompactIndex(16)
+            for (i in 0 until 16) writeU8(if (i == 0) 0 else if (i % 2 == 0) 2 else 1)
+            writeI32(4); writeI32(4); writeU8(2); writeU8(2)
+            // Mip 1: 2x2
+            writeU32(0u)
+            writeCompactIndex(4)
+            writeBytes(byteArrayOf(0, 1, 2, 1))
+            writeI32(2); writeI32(2); writeU8(1); writeU8(1)
+            // Mip 2: 1x1
+            writeU32(0u)
+            writeCompactIndex(1)
+            writeBytes(byteArrayOf(2))
+            writeI32(1); writeI32(1); writeU8(0); writeU8(0)
+        }.toByteArray()
+
+        val exp = com.example.engine.Ue1ExportEntry(
+            index = 1,
+            classLabel = "Texture",
+            superRef = 0,
+            packageRef = 0,
+            objectName = "Grate01",
+            objectFlags = 0u,
+            serialSize = texPayload.size,
+            serialOffset = 0
+        )
+        val decoded = com.example.engine.Ue1TextureDecoder.decodeP8Texture(
+            texPayload, pkg, exp, mapOf(1 to palette), "urban"
+        )
+        assertNotNull(decoded)
+        decoded!!
+        assertEquals("urban.grate01", decoded.key)
+        assertEquals(4, decoded.width)
+        assertEquals(4, decoded.height)
+        assertTrue(decoded.masked)
+        assertTrue(decoded.noSmooth)
+        assertTrue(decoded.twoSided)
+        assertTrue(decoded.modulated)
+        assertEquals(3, decoded.mipLevels.size)
+        assertEquals(4, decoded.mipLevels[0].width)
+        assertEquals(2, decoded.mipLevels[1].width)
+        assertEquals(1, decoded.mipLevels[2].width)
+        // Masked index 0 must have alpha == 0 on both mip 0 and mip 1
+        assertEquals(0, decoded.mipLevels[0].rgbaPixels[3].toInt() and 0xFF)
+        assertEquals(0, decoded.mipLevels[1].rgbaPixels[3].toInt() and 0xFF)
+        // Mip 2 index 2 must decode to steel blue (40, 140, 220, 255)
+        assertEquals(40, decoded.mipLevels[2].rgbaPixels[0].toInt() and 0xFF)
+        assertEquals(140, decoded.mipLevels[2].rgbaPixels[1].toInt() and 0xFF)
+        assertEquals(220, decoded.mipLevels[2].rgbaPixels[2].toInt() and 0xFF)
+        assertEquals(255, decoded.mipLevels[2].rgbaPixels[3].toInt() and 0xFF)
+    }
+
+    @Test
+    fun fallsBackToLowerMipWhenTopMipIsEmpty() {
+        val pkg = com.example.engine.Ue1PackageReport(
+            valid = true,
+            fileLabel = "Stripped.utx",
+            packageVersion = 69,
+            names = listOf(com.example.engine.Ue1NameEntry(0, "None", 0u))
+        )
+        val palette = com.example.engine.Ue1Palette(
+            name = "BasePal",
+            rgbaBytes = byteArrayOf(10, 20, 30, 255.toByte(), 240.toByte(), 120, 60, 255.toByte())
+        )
+        val texPayload = ByteArrayBuilder().apply {
+            writeCompactIndex(0) // "None"
+            writeCompactIndex(3) // 3 mips declared, mip 0 stripped (dataLen = 0)
+            // Mip 0: empty 4x4
+            writeU32(0u); writeCompactIndex(0); writeI32(4); writeI32(4); writeU8(2); writeU8(2)
+            // Mip 1: valid 2x2
+            writeU32(0u); writeCompactIndex(4); writeBytes(byteArrayOf(1, 0, 1, 1))
+            writeI32(2); writeI32(2); writeU8(1); writeU8(1)
+            // Mip 2: valid 1x1
+            writeU32(0u); writeCompactIndex(1); writeBytes(byteArrayOf(1))
+            writeI32(1); writeI32(1); writeU8(0); writeU8(0)
+        }.toByteArray()
+
+        val exp = com.example.engine.Ue1ExportEntry(
+            index = 0,
+            classLabel = "Texture",
+            superRef = 0,
+            packageRef = 0,
+            objectName = "FallbackTex",
+            objectFlags = 0u,
+            serialSize = texPayload.size,
+            serialOffset = 0
+        )
+        val decoded = com.example.engine.Ue1TextureDecoder.decodeP8Texture(
+            texPayload, pkg, exp, mapOf(1 to palette), "urban"
+        )
+        assertNotNull(decoded)
+        decoded!!
+        assertEquals(2, decoded.width)
+        assertEquals(2, decoded.height)
+        assertEquals(2, decoded.mipLevels.size)
+        assertEquals(240, decoded.rgbaPixels[0].toInt() and 0xFF)
+    }
+
+    @Test
+    fun marksStandaloneXcm1BatchesWithNormalizedUvs() {
+        val xcmBytes = buildSyntheticXcm1V2(12)
+        val res = com.example.engine.XcmBspParser.parseBytes(xcmBytes, "Maps/map12.xcm")
+        assertTrue("Expected XCM1 v2 parse ok: ${res.error}", res.ok)
+        assertTrue(res.scene!!.batches.all { it.uvsNormalized })
+    }
+
     private class ByteArrayBuilder {
         private val stream = java.io.ByteArrayOutputStream()
         val size: Int get() = stream.size()

@@ -72,6 +72,7 @@ uniform int uMasked;
 uniform float uAlpha;
 uniform float uFogEnd;
 uniform int uUnlit;
+uniform int uModulated;
 out vec4 fragColor;
 void main() {
     vec3 albedo = uBaseColor;
@@ -84,13 +85,19 @@ void main() {
         albedo = texSample.rgb;
         alpha = uAlpha * (uMasked != 0 ? 1.0 : texSample.a);
     }
+    vec3 fogColor = vec3(0.039, 0.059, 0.078);
+    float fogFactor = clamp((vDepth - uFogEnd * 0.35) / max(1.0, uFogEnd * 0.65), 0.0, 0.72);
+    if (uModulated != 0) {
+        // PF_Modulated blends with DST*SRC; neutral 0.5 gray acts as identity under distance fog.
+        fragColor = vec4(mix(albedo, vec3(0.5), fogFactor), 1.0);
+        return;
+    }
     vec3 n = normalize(vNormal);
     vec3 l = normalize(uLightDir);
     float ndotl = abs(dot(n, l));
-    float shade = (uUnlit != 0) ? 1.0 : (0.42 + 0.58 * ndotl);
+    float hemi = 0.5 + 0.5 * n.y;
+    float shade = (uUnlit != 0) ? 1.0 : (0.38 + 0.44 * ndotl + 0.18 * hemi);
     vec3 lit = albedo * shade;
-    vec3 fogColor = vec3(0.039, 0.059, 0.078);
-    float fogFactor = clamp((vDepth - uFogEnd * 0.35) / max(1.0, uFogEnd * 0.65), 0.0, 0.72);
     fragColor = vec4(mix(lit, fogColor, fogFactor), alpha);
 }
 )";
@@ -152,6 +159,7 @@ void Gles3Renderer::release_bsp_resources() noexcept {
         if (tex.id != 0) glDeleteTextures(1, &tex.id);
     }
     gpu_textures_.clear();
+    gpu_textures_by_bare_name_.clear();
     texture_upload_queue_.clear();
     texture_upload_cursor_ = 0;
     failed_texture_keys_.clear();
@@ -253,35 +261,95 @@ bool Gles3Renderer::upload_texture_safe(
     glBindTexture(GL_TEXTURE_2D, tex_id);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    if (tex->no_smooth) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    } else {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    }
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexImage2D(
-        GL_TEXTURE_2D,
-        0,
-        GL_RGBA8,
-        tex->width,
-        tex->height,
-        0,
-        GL_RGBA,
-        GL_UNSIGNED_BYTE,
-        tex->rgba_pixels.data()
-    );
-    const GLenum upload_err = glGetError();
-    if (upload_err != GL_NO_ERROR) {
+
+    int uploaded_levels = 0;
+    if (!tex->mip_levels.empty()) {
+        for (std::size_t lvl = 0; lvl < tex->mip_levels.size(); ++lvl) {
+            const auto& mip = tex->mip_levels[lvl];
+            if (mip.width <= 0 || mip.height <= 0 ||
+                mip.width > kMaxTexDim || mip.height > kMaxTexDim) {
+                if (lvl == 0) break;
+                continue;
+            }
+            const std::size_t mw = static_cast<std::size_t>(mip.width);
+            const std::size_t mh = static_cast<std::size_t>(mip.height);
+            if (mw > std::numeric_limits<std::size_t>::max() / mh) {
+                if (lvl == 0) break;
+                continue;
+            }
+            const std::size_t mp = mw * mh;
+            if (mp > std::numeric_limits<std::size_t>::max() / 4U ||
+                mip.rgba_pixels.size() < mp * 4U) {
+                if (lvl == 0) break;
+                continue;
+            }
+            glTexImage2D(GL_TEXTURE_2D, static_cast<GLint>(lvl), GL_RGBA8,
+                         mip.width, mip.height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                         mip.rgba_pixels.data());
+            if (glGetError() != GL_NO_ERROR) {
+                if (lvl == 0) {
+                    glBindTexture(GL_TEXTURE_2D, 0);
+                    glDeleteTextures(1, &tex_id);
+                    failed_texture_keys_.insert(tex->key);
+                    log_texture_warning_throttled(map_label, 0, tex->key, "glTexImage2D_error");
+                    return false;
+                }
+                break;
+            }
+            ++uploaded_levels;
+        }
+    } else {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8,
+                     tex->width, tex->height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                     tex->rgba_pixels.data());
+        if (glGetError() != GL_NO_ERROR) {
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glDeleteTextures(1, &tex_id);
+            failed_texture_keys_.insert(tex->key);
+            log_texture_warning_throttled(map_label, 0, tex->key, "glTexImage2D_error");
+            return false;
+        }
+        uploaded_levels = 1;
+    }
+
+    if (uploaded_levels == 0) {
         glBindTexture(GL_TEXTURE_2D, 0);
         glDeleteTextures(1, &tex_id);
         failed_texture_keys_.insert(tex->key);
-        log_texture_warning_throttled(map_label, 0, tex->key, "glTexImage2D_error");
+        log_texture_warning_throttled(map_label, 0, tex->key, "no_valid_mips");
         return false;
     }
-    glGenerateMipmap(GL_TEXTURE_2D);
+
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+    if (uploaded_levels == 1) {
+        glGenerateMipmap(GL_TEXTURE_2D);
+    } else {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, uploaded_levels - 1);
+    }
     glBindTexture(GL_TEXTURE_2D, 0);
 
     if (const auto existing = gpu_textures_.find(tex->key); existing != gpu_textures_.end()) {
         if (existing->second.id != 0) glDeleteTextures(1, &existing->second.id);
     }
-    gpu_textures_[tex->key] = GpuTexture{tex_id, tex->width, tex->height, tex->masked};
+    GpuTexture gpu_tex{
+        tex_id, tex->width, tex->height,
+        tex->masked, tex->no_smooth, tex->modulated,
+        tex->translucent, tex->unlit, tex->two_sided
+    };
+    gpu_textures_[tex->key] = gpu_tex;
+    const std::size_t dot = tex->key.rfind('.');
+    const std::string bare = (dot == std::string::npos) ? tex->key : tex->key.substr(dot + 1);
+    if (!bare.empty() && gpu_textures_by_bare_name_.find(bare) == gpu_textures_by_bare_name_.end()) {
+        gpu_textures_by_bare_name_[bare] = gpu_tex;
+    }
     return true;
 }
 
@@ -473,6 +541,7 @@ void Gles3Renderer::on_surface_created() {
         bsp_alpha_loc_ = glGetUniformLocation(bsp_program_, "uAlpha");
         bsp_fog_end_loc_ = glGetUniformLocation(bsp_program_, "uFogEnd");
         bsp_unlit_loc_ = glGetUniformLocation(bsp_program_, "uUnlit");
+        bsp_modulated_loc_ = glGetUniformLocation(bsp_program_, "uModulated");
     }
 
     build_scene_buffers();
@@ -617,6 +686,8 @@ void Gles3Renderer::process_pending_scene() {
         gpu.translucent = batch.translucent;
         gpu.two_sided = batch.two_sided;
         gpu.unlit = batch.unlit;
+        gpu.modulated = batch.modulated;
+        gpu.uvs_normalized = batch.uvs_normalized;
         gpu.vertex_count = static_cast<GLsizei>(batch.vertices.size());
 
         glGenVertexArrays(1, &gpu.vao);
@@ -835,21 +906,43 @@ void Gles3Renderer::on_draw_frame() {
             glUniform1f(bsp_fog_end_loc_, z_far);
 
             glActiveTexture(GL_TEXTURE0);
+            auto resolve_gpu_tex = [&](const std::string& key) -> const GpuTexture* {
+                if (key.empty() || key == "__untextured__") return nullptr;
+                if (const auto it = gpu_textures_.find(key); it != gpu_textures_.end() && it->second.id != 0) {
+                    return &it->second;
+                }
+                const std::size_t dot = key.rfind('.');
+                const std::string bare = (dot == std::string::npos) ? key : key.substr(dot + 1);
+                if (!bare.empty()) {
+                    if (const auto bit = gpu_textures_by_bare_name_.find(bare);
+                        bit != gpu_textures_by_bare_name_.end() && bit->second.id != 0) {
+                        return &bit->second;
+                    }
+                }
+                return nullptr;
+            };
+
             auto draw_batch = [&](std::size_t batch_idx, const GpuBspBatch& batch) {
                 if (batch.vao == 0 || batch.vertex_count < 3) {
                     return;
                 }
-                const auto tex_it = gpu_textures_.find(batch.texture_key);
-                const bool tex_ready = (tex_it != gpu_textures_.end() && tex_it->second.id != 0);
-                const bool use_tex = (mode == RenderMode::Textured && tex_ready);
+                const GpuTexture* tex = resolve_gpu_tex(batch.texture_key);
+                const bool is_modulated = batch.modulated || (tex != nullptr && tex->modulated);
+                const bool is_translucent = !is_modulated && (batch.translucent || (tex != nullptr && tex->translucent));
+                const bool is_unlit = batch.unlit || (tex != nullptr && tex->unlit);
+                const bool is_masked = batch.masked || (tex != nullptr && tex->masked);
+                const bool use_tex = (mode == RenderMode::Textured && tex != nullptr && tex->id != 0);
                 if (use_tex) {
-                    const auto& tex = tex_it->second;
-                    glBindTexture(GL_TEXTURE_2D, tex.id);
+                    glBindTexture(GL_TEXTURE_2D, tex->id);
                     glUniform1i(bsp_use_tex_loc_, 1);
-                    glUniform2f(bsp_uv_scale_loc_,
-                                256.0f / static_cast<float>(std::max(1, tex.width)),
-                                256.0f / static_cast<float>(std::max(1, tex.height)));
-                    glUniform1i(bsp_masked_loc_, (batch.masked || tex.masked) ? 1 : 0);
+                    if (batch.uvs_normalized) {
+                        glUniform2f(bsp_uv_scale_loc_, 1.0f, 1.0f);
+                    } else {
+                        glUniform2f(bsp_uv_scale_loc_,
+                                    256.0f / static_cast<float>(std::max(1, tex->width)),
+                                    256.0f / static_cast<float>(std::max(1, tex->height)));
+                    }
+                    glUniform1i(bsp_masked_loc_, is_masked ? 1 : 0);
                 } else {
                     if (mode == RenderMode::Textured && texture_upload_cursor_ == 0 &&
                         texture_upload_queue_.empty() &&
@@ -866,22 +959,37 @@ void Gles3Renderer::on_draw_frame() {
                             batch.fallback_color[0],
                             batch.fallback_color[1],
                             batch.fallback_color[2]);
-                glUniform1f(bsp_alpha_loc_, batch.translucent ? 0.68f : 1.0f);
-                glUniform1i(bsp_unlit_loc_, batch.unlit ? 1 : 0);
+                glUniform1f(bsp_alpha_loc_, is_translucent ? 0.68f : 1.0f);
+                glUniform1i(bsp_unlit_loc_, is_unlit ? 1 : 0);
+                glUniform1i(bsp_modulated_loc_, is_modulated ? 1 : 0);
 
                 glBindVertexArray(batch.vao);
                 glDrawArrays(GL_TRIANGLES, 0, batch.vertex_count);
             };
 
             // Pass 1: opaque and alpha-masked geometry
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             for (std::size_t i = 0; i < gpu_batches_.size(); ++i) {
-                if (!gpu_batches_[i].translucent) draw_batch(i, gpu_batches_[i]);
+                const GpuTexture* tex = resolve_gpu_tex(gpu_batches_[i].texture_key);
+                const bool is_mod = gpu_batches_[i].modulated || (tex != nullptr && tex->modulated);
+                const bool is_trans = !is_mod && (gpu_batches_[i].translucent || (tex != nullptr && tex->translucent));
+                if (!is_mod && !is_trans) draw_batch(i, gpu_batches_[i]);
             }
             // Pass 2: translucent surfaces with depth writes disabled
             glDepthMask(GL_FALSE);
             for (std::size_t i = 0; i < gpu_batches_.size(); ++i) {
-                if (gpu_batches_[i].translucent) draw_batch(i, gpu_batches_[i]);
+                const GpuTexture* tex = resolve_gpu_tex(gpu_batches_[i].texture_key);
+                const bool is_mod = gpu_batches_[i].modulated || (tex != nullptr && tex->modulated);
+                const bool is_trans = !is_mod && (gpu_batches_[i].translucent || (tex != nullptr && tex->translucent));
+                if (is_trans) draw_batch(i, gpu_batches_[i]);
             }
+            // Pass 3: modulated surfaces (PF_Modulated -> DST*SRC)
+            glBlendFunc(GL_DST_COLOR, GL_SRC_COLOR);
+            for (std::size_t i = 0; i < gpu_batches_.size(); ++i) {
+                const GpuTexture* tex = resolve_gpu_tex(gpu_batches_[i].texture_key);
+                if (gpu_batches_[i].modulated || (tex != nullptr && tex->modulated)) draw_batch(i, gpu_batches_[i]);
+            }
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glDepthMask(GL_TRUE);
             glBindTexture(GL_TEXTURE_2D, 0);
         }
