@@ -16,6 +16,9 @@
     <string name="viewport_move_stick_desc">Move camera joystick</string>
     <string name="viewport_look_stick_desc">Look camera joystick</string>
     <string name="viewport_hud_title">UE1 GLES 3.0 RUNTIME</string>
+    <string name="viewport_cycle_mode">Cycle render mode</string>
+    <string name="viewport_clear_bsp">Clear loaded BSP map</string>
+    <string name="viewport_no_map_hint">No .unr BSP loaded — open one in Package tab</string>
 
     <!-- VFS -->
     <string name="vfs_title">Case-Insensitive VFS</string>
@@ -49,6 +52,7 @@
     <string name="pkg_tab_names">Names</string>
     <string name="pkg_tab_exports">Exports</string>
     <string name="pkg_tab_imports">Imports</string>
+    <string name="pkg_tab_textures">Textures</string>
     <string name="pkg_tab_hex">Hex</string>
     <string name="pkg_filter_hint">Filter table entries…</string>
     <string name="pkg_magic_valid">MAGIC VALID</string>
@@ -56,6 +60,9 @@
     <string name="pkg_version_match">V69 / BUILD 420</string>
     <string name="pkg_version_diff">CUSTOM VERSION</string>
     <string name="pkg_folder_packages_title">PACKAGES IN SELECTED SAF FOLDER</string>
+    <string name="pkg_load_bsp">Load BSP in Viewport</string>
+    <string name="pkg_loading_bsp">Extracting BSP &amp; P8 Textures…</string>
+    <string name="pkg_textures_empty">No TEXF_P8 textures found in this package.</string>
 
     <!-- Build Cockpit -->
     <string name="build_title">NDK &amp; Cloud Build</string>

@@ -13,6 +13,8 @@ set(ENGINE_SOURCES
     engine/common/binary_reader.cpp
     engine/vfs/ue1_vfs.cpp
     engine/ue1/ue1_package.cpp
+    engine/ue1/ue1_bsp.cpp
+    engine/ue1/ue1_texture.cpp
     engine/renderer/gles3_renderer.cpp
     engine/jni_bridge.cpp
 )

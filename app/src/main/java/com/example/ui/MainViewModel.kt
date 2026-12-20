@@ -7,14 +7,19 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.engine.BspScene
 import com.example.engine.EngineSelfTest
 import com.example.engine.EngineTelemetry
 import com.example.engine.NativeBridge
+import com.example.engine.RenderMode
 import com.example.engine.RepoFileItem
 import com.example.engine.SelfTestCheck
+import com.example.engine.Ue1BspParser
+import com.example.engine.Ue1DecodedTexture
 import com.example.engine.Ue1HeaderVerification
 import com.example.engine.Ue1PackageParser
 import com.example.engine.Ue1PackageReport
+import com.example.engine.Ue1TextureDecoder
 import com.example.engine.Ue1Vfs
 import com.example.engine.VfsEntry
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +30,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
 enum class AppTab { VIEWPORT, VFS, PACKAGE, BUILD }
 
@@ -45,8 +51,15 @@ data class MainUiState(
     val importStatusText: String = "",
     val importError: String? = null,
     val packageReport: Ue1PackageReport? = null,
+    val inspectedTextures: List<Ue1DecodedTexture> = emptyList(),
     val isParsingPackage: Boolean = false,
     val packageTableFilter: String = "",
+    val activeBspScene: BspScene? = null,
+    val activeBspTextures: List<Ue1DecodedTexture> = emptyList(),
+    val renderMode: RenderMode = RenderMode.TEXTURED,
+    val isLoadingBsp: Boolean = false,
+    val bspLoadStatus: String = "",
+    val bspLoadError: String? = null,
     val isVerifyingFolder: Boolean = false,
     val headerVerifications: List<Ue1HeaderVerification> = emptyList(),
     val verificationSummary: String = "",
@@ -63,7 +76,9 @@ private val DEFAULT_REPO_FILES = listOf(
     RepoFileItem("app/src/main/cpp/engine/common/binary_reader.cpp", "Little-endian FArchive, CompactIndex, FString", "C++"),
     RepoFileItem("app/src/main/cpp/engine/vfs/ue1_vfs.cpp", "Thread-safe case-insensitive UE1 VFS", "C++"),
     RepoFileItem("app/src/main/cpp/engine/ue1/ue1_package.cpp", "UE1 header 0x9E2A83C1 v69 & tables parser", "C++"),
-    RepoFileItem("app/src/main/cpp/engine/renderer/gles3_renderer.cpp", "GLSL #version 300 es 3D viewport & camera", "C++"),
+    RepoFileItem("app/src/main/cpp/engine/ue1/ue1_bsp.cpp", "UModel BSP extractor & UE1→GLES3 coords", "C++"),
+    RepoFileItem("app/src/main/cpp/engine/ue1/ue1_texture.cpp", "UPalette & TEXF_P8 → RGBA8 decoder", "C++"),
+    RepoFileItem("app/src/main/cpp/engine/renderer/gles3_renderer.cpp", "Textured GLES3 BSP renderer & camera", "C++"),
     RepoFileItem("app/src/main/cpp/engine/jni_bridge.cpp", "JNI entry point binding Kotlin ↔ C++20", "JNI"),
     RepoFileItem("app/src/main/cpp/engine/native_activity_main.cpp", "Optional standalone NativeActivity + EGL loop", "EGL")
 )
@@ -74,6 +89,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val dataRoot: File = Ue1Vfs.getDataRoot(application)
     private val prefs = application.getSharedPreferences(SAF_PREFS_NAME, Context.MODE_PRIVATE)
 
+    private var lastInspectedBytes: ByteArray? = null
     private val _uiState = MutableStateFlow(MainUiState(vfsRoot = dataRoot.absolutePath))
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
@@ -95,6 +111,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun togglePaused() {
         _uiState.update { it.copy(isPaused = !it.isPaused) }
+    }
+
+    fun cycleRenderMode() {
+        _uiState.update { it.copy(renderMode = it.renderMode.next()) }
+    }
+
+    fun clearActiveBsp() {
+        if (NativeBridge.isLoaded) {
+            runCatching { NativeBridge.nativeClearBsp() }
+        }
+        _uiState.update {
+            it.copy(
+                activeBspScene = null,
+                activeBspTextures = emptyList(),
+                bspLoadStatus = "",
+                bspLoadError = null
+            )
+        }
     }
 
     private fun restoreSavedSafFolder() {
@@ -232,9 +266,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     importError = null,
                     headerVerifications = emptyList(),
                     verificationSummary = "",
-                    packageReport = null
+                    packageReport = null,
+                    inspectedTextures = emptyList(),
+                    activeBspScene = null,
+                    activeBspTextures = emptyList(),
+                    bspLoadStatus = "",
+                    bspLoadError = null
                 )
             }
+            lastInspectedBytes = null
             refreshLocalVfs()
         }
     }
@@ -259,21 +299,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val context = getApplication<Application>()
         viewModelScope.launch {
             _uiState.update {
-                it.copy(activeTab = AppTab.PACKAGE, isParsingPackage = true, packageTableFilter = "")
+                it.copy(
+                    activeTab = AppTab.PACKAGE,
+                    isParsingPackage = true,
+                    packageTableFilter = "",
+                    bspLoadError = null,
+                    bspLoadStatus = "",
+                    inspectedTextures = emptyList()
+                )
             }
-            val report = withContext(Dispatchers.IO) {
+            val (rawBytes, report, decodedTex) = withContext(Dispatchers.IO) {
                 runCatching {
                     val bytes = vfs.readEntryBytes(context, entry)
-                    Ue1PackageParser.parseWithBestBackend(bytes, entry.virtualPath)
+                    val parsed = Ue1PackageParser.parseWithBestBackend(bytes, entry.virtualPath)
+                    val prefix = entry.fileName.substringBeforeLast('.').lowercase(Locale.ROOT)
+                    val texList = if (parsed.valid) {
+                        Ue1TextureDecoder.decodeAllP8Textures(bytes, parsed, prefix)
+                    } else {
+                        emptyList()
+                    }
+                    Triple(bytes, parsed, texList)
                 }.getOrElse { err ->
-                    Ue1PackageReport(
-                        valid = false,
-                        error = err.message ?: "Failed to read bytes from ${entry.fileName}.",
-                        fileLabel = entry.virtualPath
+                    Triple(
+                        null,
+                        Ue1PackageReport(
+                            valid = false,
+                            error = err.message ?: "Failed to read bytes from ${entry.fileName}.",
+                            fileLabel = entry.virtualPath
+                        ),
+                        emptyList()
                     )
                 }
             }
-            _uiState.update { it.copy(packageReport = report, isParsingPackage = false) }
+            lastInspectedBytes = rawBytes
+            _uiState.update {
+                it.copy(
+                    packageReport = report,
+                    inspectedTextures = decodedTex,
+                    isParsingPackage = false
+                )
+            }
         }
     }
 
@@ -326,23 +391,127 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val context = getApplication<Application>()
         viewModelScope.launch {
             _uiState.update {
-                it.copy(activeTab = AppTab.PACKAGE, isParsingPackage = true, packageTableFilter = "")
+                it.copy(
+                    activeTab = AppTab.PACKAGE,
+                    isParsingPackage = true,
+                    packageTableFilter = "",
+                    bspLoadError = null,
+                    bspLoadStatus = "",
+                    inspectedTextures = emptyList()
+                )
             }
-            val report = withContext(Dispatchers.IO) {
+            val (rawBytes, report, decodedTex) = withContext(Dispatchers.IO) {
                 runCatching {
                     val displayName = resolveDisplayName(uri) ?: uri.lastPathSegment ?: "package.u"
                     val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                         ?: throw IllegalStateException("Unable to open selected document.")
-                    Ue1PackageParser.parseWithBestBackend(bytes, displayName)
+                    val parsed = Ue1PackageParser.parseWithBestBackend(bytes, displayName)
+                    val prefix = displayName.substringBeforeLast('.').lowercase(Locale.ROOT)
+                    val texList = if (parsed.valid) {
+                        Ue1TextureDecoder.decodeAllP8Textures(bytes, parsed, prefix)
+                    } else {
+                        emptyList()
+                    }
+                    Triple(bytes, parsed, texList)
                 }.getOrElse { err ->
-                    Ue1PackageReport(
-                        valid = false,
-                        error = err.message ?: "Failed to read selected file.",
-                        fileLabel = uri.lastPathSegment ?: "unknown"
+                    Triple(
+                        null,
+                        Ue1PackageReport(
+                            valid = false,
+                            error = err.message ?: "Failed to read selected file.",
+                            fileLabel = uri.lastPathSegment ?: "unknown"
+                        ),
+                        emptyList()
                     )
                 }
             }
-            _uiState.update { it.copy(packageReport = report, isParsingPackage = false) }
+            lastInspectedBytes = rawBytes
+            _uiState.update {
+                it.copy(
+                    packageReport = report,
+                    inspectedTextures = decodedTex,
+                    isParsingPackage = false
+                )
+            }
+        }
+    }
+
+    fun loadCurrentPackageBspIntoViewport() {
+        val context = getApplication<Application>()
+        val report = _uiState.value.packageReport ?: return
+        val mapBytes = lastInspectedBytes ?: run {
+            _uiState.update { it.copy(bspLoadError = "Package bytes not cached. Re-open the .unr file.") }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoadingBsp = true,
+                    bspLoadError = null,
+                    bspLoadStatus = "Extracting UModel BSP geometry…"
+                )
+            }
+
+            val outcome = withContext(Dispatchers.IO) {
+                val parsedBsp = Ue1BspParser.extractBspScene(mapBytes, report)
+                val scene = parsedBsp.scene ?: return@withContext Result.failure<Pair<BspScene, List<Ue1DecodedTexture>>>(
+                    IllegalStateException(parsedBsp.error.ifEmpty { "Failed to extract BSP geometry." })
+                )
+
+                val allTextures = ArrayList<Ue1DecodedTexture>()
+                // Embedded MyLevel / local P8 textures (stored under "local.<name>")
+                allTextures += Ue1TextureDecoder.decodeAllP8Textures(mapBytes, report, "local")
+
+                // Resolve external .utx packages via mounted VFS (SAF or local)
+                for (pkgName in scene.referencedPackages) {
+                    val utxEntry = vfs.resolve("Textures/$pkgName.utx")
+                        ?: vfs.resolve("$pkgName.utx")
+                        ?: continue
+                    runCatching {
+                        val utxBytes = vfs.readEntryBytes(context, utxEntry)
+                        val utxReport = Ue1PackageParser.parseBytes(utxBytes, utxEntry.virtualPath)
+                        if (utxReport.valid) {
+                            allTextures += Ue1TextureDecoder.decodeAllP8Textures(
+                                rawBytes = utxBytes,
+                                pkg = utxReport,
+                                packagePrefix = pkgName
+                            )
+                        }
+                    }
+                }
+
+                if (NativeBridge.isLoaded) {
+                    runCatching {
+                        NativeBridge.nativeLoadBspFromBytes(mapBytes, report.fileLabel)
+                    }
+                }
+
+                Result.success(scene to allTextures)
+            }
+
+            outcome.onSuccess { (scene, textures) ->
+                val texKeys = textures.map { it.key }.toSet()
+                val matched = scene.batches.count { it.textureKey in texKeys }
+                _uiState.update {
+                    it.copy(
+                        isLoadingBsp = false,
+                        activeBspScene = scene,
+                        activeBspTextures = textures,
+                        bspLoadStatus = "Loaded ${scene.triangleCount} tris · $matched/${scene.batches.size} materials textured (${textures.size} P8)",
+                        bspLoadError = null,
+                        activeTab = AppTab.VIEWPORT
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoadingBsp = false,
+                        bspLoadStatus = "",
+                        bspLoadError = err.message ?: "BSP extraction failed."
+                    )
+                }
+            }
         }
     }
 

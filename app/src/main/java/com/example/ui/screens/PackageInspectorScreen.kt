@@ -50,15 +50,23 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.material.icons.filled.ViewInAr
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import com.example.engine.Ue1DecodedTexture
 import com.example.engine.Ue1HeaderVerification
 import com.example.engine.Ue1PackageReport
+import com.example.engine.Ue1TextureDecoder
 import com.example.engine.Ue1Vfs
 import com.example.engine.VfsEntry
 import com.example.ui.MainUiState
 import com.example.ui.components.StatusBadge
 import java.util.Locale
 
-private enum class PackageSubTab { HEADER, NAMES, EXPORTS, IMPORTS, HEX }
+private enum class PackageSubTab { HEADER, TEXTURES, NAMES, EXPORTS, IMPORTS, HEX }
 
 @Composable
 fun PackageInspectorScreen(
@@ -66,6 +74,7 @@ fun PackageInspectorScreen(
     onPickPackageFile: () -> Unit,
     onVerifyFolder: () -> Unit,
     onInspectVfsEntry: (VfsEntry) -> Unit,
+    onLoadBsp: () -> Unit,
     onFilterChange: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -214,6 +223,56 @@ fun PackageInspectorScreen(
                     PackageStatusBanner(report)
                 }
 
+                val hasBspModel = report.valid && (
+                    report.exports.any { it.classLabel == "Model" } ||
+                        report.fileLabel.endsWith(".unr", ignoreCase = true)
+                    )
+                if (hasBspModel) {
+                    item {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = onLoadBsp,
+                                    enabled = !state.isLoadingBsp,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("load_bsp_viewport_button")
+                                ) {
+                                    Icon(Icons.Filled.ViewInAr, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = if (state.isLoadingBsp) stringResource(R.string.pkg_loading_bsp)
+                                        else stringResource(R.string.pkg_load_bsp)
+                                    )
+                                }
+                                if (state.isLoadingBsp) {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
+                                if (!state.bspLoadError.isNullOrBlank()) {
+                                    Text(
+                                        text = state.bspLoadError,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                } else if (state.bspLoadStatus.isNotBlank()) {
+                                    Text(
+                                        text = state.bspLoadStatus,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.tertiary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 item {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -225,6 +284,11 @@ fun PackageInspectorScreen(
                             selected = subTab == PackageSubTab.HEADER,
                             onClick = { subTab = PackageSubTab.HEADER },
                             label = { Text(stringResource(R.string.pkg_tab_summary)) }
+                        )
+                        FilterChip(
+                            selected = subTab == PackageSubTab.TEXTURES,
+                            onClick = { subTab = PackageSubTab.TEXTURES },
+                            label = { Text("${stringResource(R.string.pkg_tab_textures)} (${state.inspectedTextures.size})") }
                         )
                         FilterChip(
                             selected = subTab == PackageSubTab.NAMES,
@@ -266,6 +330,41 @@ fun PackageInspectorScreen(
 
                 when (subTab) {
                     PackageSubTab.HEADER -> item { PackageHeaderCard(report) }
+                    PackageSubTab.TEXTURES -> {
+                        if (state.inspectedTextures.isEmpty()) {
+                            item {
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.pkg_textures_empty),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(16.dp)
+                                    )
+                                }
+                            }
+                        } else {
+                            val pairs = state.inspectedTextures.chunked(2)
+                            items(pairs, key = { pair -> "tx_${pair.first().key}" }) { row ->
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    row.forEach { tex ->
+                                        P8TexturePreviewCard(
+                                            texture = tex,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    if (row.size == 1) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    }
                     PackageSubTab.HEX -> item { HexDumpCard(report.headerPreviewHex) }
                     PackageSubTab.NAMES -> {
                         val rows = report.names.filter { filter.isEmpty() || it.name.lowercase(Locale.US).contains(filter) }
@@ -553,6 +652,73 @@ private fun TableRowCard(indexLabel: String, title: String, subtitle: String) {
                     text = subtitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun P8TexturePreviewCard(
+    texture: Ue1DecodedTexture,
+    modifier: Modifier = Modifier
+) {
+    val imageBitmap = remember(texture) {
+        Ue1TextureDecoder.toBitmap(texture).asImageBitmap()
+    }
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = modifier
+    ) {
+        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1f)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                Image(
+                    bitmap = imageBitmap,
+                    contentDescription = texture.name,
+                    contentScale = ContentScale.Fit,
+                    filterQuality = FilterQuality.None,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            Text(
+                text = texture.name,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "${texture.width}×${texture.height} P8",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (texture.masked) {
+                    StatusBadge(
+                        text = "MASK",
+                        accentColor = MaterialTheme.colorScheme.secondary,
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer
+                    )
+                }
+            }
+            if (texture.paletteName.isNotEmpty()) {
+                Text(
+                    text = "PAL: ${texture.paletteName}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }

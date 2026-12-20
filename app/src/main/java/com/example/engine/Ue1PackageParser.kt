@@ -461,6 +461,8 @@ object Ue1PackageParser {
             return b0 or (b1 shl 8)
         }
 
+        fun readI16(): Short = readU16().toShort()
+
         fun readU32(): UInt {
             val b0 = readU8().toUInt()
             val b1 = readU8().toUInt()
@@ -470,6 +472,8 @@ object Ue1PackageParser {
         }
 
         fun readI32(): Int = readU32().toInt()
+
+        fun readF32(): Float = java.lang.Float.intBitsToFloat(readI32())
 
         fun readBytes(count: Int): ByteArray {
             val slice = data.copyOfRange(pos, pos + count)

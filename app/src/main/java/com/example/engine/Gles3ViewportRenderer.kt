@@ -10,16 +10,37 @@ import java.nio.FloatBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.cos
+import kotlin.math.max
 import kotlin.math.sin
 
 /**
- * OpenGL ES 3.0 viewport renderer.
- * Delegates straight to C++20 libenforcer_native.so when compiled with NDK;
- * otherwise runs the matching GLSL #version 300 es pipeline directly on JVM.
+ * OpenGL ES 3.0 viewport renderer for tactical reference grid and textured UE1 BSP maps.
+ * Delegates to C++20 libenforcer_native.so when compiled with NDK; otherwise runs the
+ * matching GLSL #version 300 es textured BSP pipeline directly via GLES30.
  */
 class Gles3ViewportRenderer(
     private val onTelemetryUpdate: (EngineTelemetry) -> Unit
 ) : GLSurfaceView.Renderer {
+
+    private class GpuTexture(
+        val id: Int,
+        val width: Int,
+        val height: Int,
+        val masked: Boolean
+    )
+
+    private class GpuBspBatch(
+        val vao: Int,
+        val vbo: Int,
+        val wireVao: Int,
+        val wireVbo: Int,
+        val vertexCount: Int,
+        val wireVertexCount: Int,
+        val textureKey: String,
+        val fallbackColor: FloatArray,
+        val masked: Boolean,
+        val translucent: Boolean
+    )
 
     @Volatile private var moveX = 0f
     @Volatile private var moveY = 0f
@@ -27,9 +48,27 @@ class Gles3ViewportRenderer(
     @Volatile private var lookY = 0f
     @Volatile private var showGrid = true
     @Volatile private var paused = false
+    @Volatile private var renderMode = RenderMode.TEXTURED
 
-    private var program = 0
-    private var mvpLocation = -1
+    private val sceneLock = Any()
+    private var currentScene: BspScene? = null
+    private var currentTextures: List<Ue1DecodedTexture> = emptyList()
+    private var pendingUpload = false
+    private var pendingClear = false
+
+    private var lineProgram = 0
+    private var lineMvpLoc = -1
+    private var bspProgram = 0
+    private var bspMvpLoc = -1
+    private var bspUvScaleLoc = -1
+    private var bspUseTexLoc = -1
+    private var bspTexLoc = -1
+    private var bspBaseColorLoc = -1
+    private var bspLightDirLoc = -1
+    private var bspMaskedLoc = -1
+    private var bspAlphaLoc = -1
+    private var bspFogEndLoc = -1
+
     private var gridVao = 0
     private var gridVbo = 0
     private var gridVertexCount = 0
@@ -37,12 +76,22 @@ class Gles3ViewportRenderer(
     private var rigVbo = 0
     private var rigVertexCount = 0
 
+    private val gpuBatches = ArrayList<GpuBspBatch>()
+    private val gpuTextures = LinkedHashMap<String, GpuTexture>()
+    private var hasLoadedBsp = false
+    private var activeMapLabel = ""
+    private var activeTriangleCount = 0
+    private var activeBoundsCenter = Vec3f()
+    private var activeBoundsRadius = 10f
+
     private val projMatrix = FloatArray(16)
     private val viewMatrix = FloatArray(16)
     private val vpMatrix = FloatArray(16)
     private val modelMatrix = FloatArray(16)
     private val mvpMatrix = FloatArray(16)
 
+    private var surfaceWidth = 1
+    private var surfaceHeight = 1
     private var posX = 0f
     private var posY = 2.6f
     private var posZ = 8.4f
@@ -80,13 +129,61 @@ class Gles3ViewportRenderer(
         if (NativeBridge.isLoaded) NativeBridge.nativeSetPaused(isPaused)
     }
 
+    fun setRenderMode(mode: RenderMode) {
+        renderMode = mode
+        if (NativeBridge.isLoaded) {
+            NativeBridge.nativeSetRenderMode(mode.nativeValue)
+        }
+    }
+
+    fun setBspScene(scene: BspScene?, textures: List<Ue1DecodedTexture>) {
+        synchronized(sceneLock) {
+            if (scene === currentScene && textures === currentTextures) return
+            currentScene = scene
+            currentTextures = textures
+            if (scene != null) {
+                pendingUpload = true
+                pendingClear = false
+            } else {
+                pendingClear = true
+                pendingUpload = false
+            }
+        }
+    }
+
+    fun clearBspScene() {
+        synchronized(sceneLock) {
+            currentScene = null
+            currentTextures = emptyList()
+            pendingClear = true
+            pendingUpload = false
+        }
+        if (NativeBridge.isLoaded) NativeBridge.nativeClearBsp()
+    }
+
     fun resetCamera() {
-        posX = 0f
-        posY = 2.6f
-        posZ = 8.4f
-        yawDeg = 0f
-        pitchDeg = -16f
+        if (hasLoadedBsp) {
+            frameCameraToBounds(activeBoundsCenter, activeBoundsRadius)
+        } else {
+            posX = 0f
+            posY = 2.6f
+            posZ = 8.4f
+            yawDeg = 0f
+            pitchDeg = -16f
+        }
         if (NativeBridge.isLoaded) NativeBridge.nativeResetCamera()
+    }
+
+    private fun frameCameraToBounds(center: Vec3f, radius: Float) {
+        val dist = (radius * 1.45f).coerceIn(6f, 64f)
+        posX = center.x
+        posY = center.y + dist * 0.38f
+        posZ = center.z + dist * 0.92f
+        yawDeg = 0f
+        pitchDeg = -22f
+        if (NativeBridge.isLoaded) {
+            NativeBridge.nativeFrameCamera(center.x, center.y, center.z, radius)
+        }
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
@@ -99,19 +196,47 @@ class Gles3ViewportRenderer(
             NativeBridge.nativeOnSurfaceCreated()
             NativeBridge.nativeSetShowGrid(showGrid)
             NativeBridge.nativeSetPaused(paused)
+            NativeBridge.nativeSetRenderMode(renderMode.nativeValue)
             return
         }
+
+        // EGL context was recreated; drop stale GL handles without freeing on dead context.
+        gpuBatches.clear()
+        gpuTextures.clear()
+        hasLoadedBsp = false
 
         GLES30.glClearColor(0.039f, 0.059f, 0.078f, 1f)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
         GLES30.glEnable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glDisable(GLES30.GL_CULL_FACE)
 
-        program = linkProgram(VERTEX_SHADER, FRAGMENT_SHADER)
-        if (program != 0) {
-            mvpLocation = GLES30.glGetUniformLocation(program, "uMvp")
+        lineProgram = linkProgram(LINE_VERTEX_SHADER, LINE_FRAGMENT_SHADER)
+        if (lineProgram != 0) {
+            lineMvpLoc = GLES30.glGetUniformLocation(lineProgram, "uMvp")
         }
+
+        bspProgram = linkProgram(BSP_VERTEX_SHADER, BSP_FRAGMENT_SHADER)
+        if (bspProgram != 0) {
+            bspMvpLoc = GLES30.glGetUniformLocation(bspProgram, "uMvp")
+            bspUvScaleLoc = GLES30.glGetUniformLocation(bspProgram, "uUvScale")
+            bspUseTexLoc = GLES30.glGetUniformLocation(bspProgram, "uUseTexture")
+            bspTexLoc = GLES30.glGetUniformLocation(bspProgram, "uTexture")
+            bspBaseColorLoc = GLES30.glGetUniformLocation(bspProgram, "uBaseColor")
+            bspLightDirLoc = GLES30.glGetUniformLocation(bspProgram, "uLightDir")
+            bspMaskedLoc = GLES30.glGetUniformLocation(bspProgram, "uMasked")
+            bspAlphaLoc = GLES30.glGetUniformLocation(bspProgram, "uAlpha")
+            bspFogEndLoc = GLES30.glGetUniformLocation(bspProgram, "uFogEnd")
+        }
+
         buildBuffers()
+
+        synchronized(sceneLock) {
+            if (currentScene != null) {
+                pendingUpload = true
+                pendingClear = false
+            }
+        }
 
         glVersion = GLES30.glGetString(GLES30.GL_VERSION) ?: "OpenGL ES 3.0"
         glRenderer = GLES30.glGetString(GLES30.GL_RENDERER) ?: "Unknown"
@@ -119,14 +244,125 @@ class Gles3ViewportRenderer(
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
-        val w = width.coerceAtLeast(1)
-        val h = height.coerceAtLeast(1)
+        surfaceWidth = width.coerceAtLeast(1)
+        surfaceHeight = height.coerceAtLeast(1)
         if (NativeBridge.isLoaded) {
-            NativeBridge.nativeOnSurfaceChanged(w, h)
+            NativeBridge.nativeOnSurfaceChanged(surfaceWidth, surfaceHeight)
             return
         }
-        GLES30.glViewport(0, 0, w, h)
-        Matrix.perspectiveM(projMatrix, 0, 58f, w.toFloat() / h.toFloat(), 0.1f, 120f)
+        GLES30.glViewport(0, 0, surfaceWidth, surfaceHeight)
+    }
+
+    private fun releaseBspResources() {
+        val idBuf = IntArray(1)
+        for (b in gpuBatches) {
+            if (b.vbo != 0) { idBuf[0] = b.vbo; GLES30.glDeleteBuffers(1, idBuf, 0) }
+            if (b.vao != 0) { idBuf[0] = b.vao; GLES30.glDeleteVertexArrays(1, idBuf, 0) }
+            if (b.wireVbo != 0) { idBuf[0] = b.wireVbo; GLES30.glDeleteBuffers(1, idBuf, 0) }
+            if (b.wireVao != 0) { idBuf[0] = b.wireVao; GLES30.glDeleteVertexArrays(1, idBuf, 0) }
+        }
+        gpuBatches.clear()
+        for (t in gpuTextures.values) {
+            if (t.id != 0) { idBuf[0] = t.id; GLES30.glDeleteTextures(1, idBuf, 0) }
+        }
+        gpuTextures.clear()
+        hasLoadedBsp = false
+        activeMapLabel = ""
+        activeTriangleCount = 0
+    }
+
+    private fun processPendingScene() {
+        val sceneToUpload: BspScene?
+        val texturesToUpload: List<Ue1DecodedTexture>
+        val shouldClear: Boolean
+        synchronized(sceneLock) {
+            shouldClear = pendingClear
+            if (pendingUpload && currentScene != null) {
+                sceneToUpload = currentScene
+                texturesToUpload = currentTextures
+                pendingUpload = false
+                pendingClear = false
+            } else {
+                sceneToUpload = null
+                texturesToUpload = emptyList()
+                pendingClear = false
+            }
+        }
+
+        if (shouldClear) {
+            releaseBspResources()
+            return
+        }
+        val scene = sceneToUpload ?: return
+
+        releaseBspResources()
+
+        val texIdBuf = IntArray(1)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        for (tex in texturesToUpload) {
+            val expected = tex.width * tex.height * 4
+            if (tex.width <= 0 || tex.height <= 0 || tex.rgbaPixels.size < expected) continue
+
+            val pixelBuf = ByteBuffer.allocateDirect(expected)
+                .order(ByteOrder.nativeOrder())
+                .put(tex.rgbaPixels, 0, expected)
+            pixelBuf.position(0)
+
+            GLES30.glGenTextures(1, texIdBuf, 0)
+            val texId = texIdBuf[0]
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_REPEAT)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D,
+                0,
+                GLES30.GL_RGBA8,
+                tex.width,
+                tex.height,
+                0,
+                GLES30.GL_RGBA,
+                GLES30.GL_UNSIGNED_BYTE,
+                pixelBuf
+            )
+            GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+            gpuTextures[tex.key] = GpuTexture(texId, tex.width, tex.height, tex.masked)
+        }
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+
+        for (batch in scene.batches) {
+            val data = batch.interleavedVertices
+            val vCount = batch.vertexCount
+            if (vCount < 3) continue
+            val fallback = Ue1TextureDecoder.deterministicColor(batch.textureKey)
+
+            val (vao, vbo) = uploadBspBatchBuffer(data)
+            val wireData = buildWireframeEdges(data, fallback)
+            val (wVao, wVbo) = uploadLineBuffer(wireData)
+
+            gpuBatches += GpuBspBatch(
+                vao = vao,
+                vbo = vbo,
+                wireVao = wVao,
+                wireVbo = wVbo,
+                vertexCount = vCount,
+                wireVertexCount = wireData.size / LINE_FLOATS_PER_VERTEX,
+                textureKey = batch.textureKey,
+                fallbackColor = fallback,
+                masked = batch.masked,
+                translucent = batch.translucent
+            )
+        }
+
+        hasLoadedBsp = gpuBatches.isNotEmpty()
+        activeMapLabel = scene.mapLabel
+        activeTriangleCount = scene.triangleCount
+        activeBoundsCenter = scene.boundsCenter
+        activeBoundsRadius = max(1f, scene.boundsRadius)
+        if (hasLoadedBsp) {
+            frameCameraToBounds(activeBoundsCenter, activeBoundsRadius)
+        }
     }
 
     override fun onDrawFrame(gl: GL10?) {
@@ -140,6 +376,9 @@ class Gles3ViewportRenderer(
                 if (!json.isNullOrBlank()) {
                     runCatching {
                         val obj = JSONObject(json)
+                        val modeInt = obj.optInt("renderMode", renderMode.nativeValue)
+                        val mode = RenderMode.entries.firstOrNull { it.nativeValue == modeInt }
+                            ?: renderMode
                         onTelemetryUpdate(
                             EngineTelemetry(
                                 posX = obj.optDouble("posX").toFloat(),
@@ -148,6 +387,11 @@ class Gles3ViewportRenderer(
                                 yawDeg = obj.optDouble("yaw").toFloat(),
                                 pitchDeg = obj.optDouble("pitch").toFloat(),
                                 fps = obj.optDouble("fps").toFloat(),
+                                bspTriangles = obj.optInt("bspTriangles", 0),
+                                bspBatches = obj.optInt("bspBatches", 0),
+                                uploadedTextures = obj.optInt("uploadedTextures", 0),
+                                activeMap = obj.optString("activeMap", ""),
+                                renderMode = mode,
                                 glVersion = obj.optString("glVersion", "GLES 3.0"),
                                 glRenderer = obj.optString("glRenderer", ""),
                                 glVendor = obj.optString("glVendor", ""),
@@ -159,6 +403,8 @@ class Gles3ViewportRenderer(
             }
             return
         }
+
+        processPendingScene()
 
         val dt = ((now - lastFrameNs) / 1_000_000_000.0f).coerceIn(0f, 0.05f)
         lastFrameNs = now
@@ -177,38 +423,94 @@ class Gles3ViewportRenderer(
             val yawRad = Math.toRadians(yawDeg.toDouble()).toFloat()
             val sinY = sin(yawRad)
             val cosY = cos(yawRad)
-            val speed = 6.5f
+            val speed = if (hasLoadedBsp) (activeBoundsRadius * 0.65f).coerceIn(6.5f, 36f) else 6.5f
             posX += (moveX * cosY + moveY * sinY) * speed * dt
             posZ += (moveX * sinY - moveY * cosY) * speed * dt
         }
 
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
-        if (program != 0) {
-            Matrix.setIdentityM(viewMatrix, 0)
-            Matrix.rotateM(viewMatrix, 0, -pitchDeg, 1f, 0f, 0f)
-            Matrix.rotateM(viewMatrix, 0, yawDeg, 0f, 1f, 0f)
-            Matrix.translateM(viewMatrix, 0, -posX, -posY, -posZ)
-            Matrix.multiplyMM(vpMatrix, 0, projMatrix, 0, viewMatrix, 0)
 
-            GLES30.glUseProgram(program)
+        val aspect = surfaceWidth.toFloat() / surfaceHeight.toFloat()
+        val zFar = if (hasLoadedBsp) max(260f, activeBoundsRadius * 6f) else 120f
+        Matrix.perspectiveM(projMatrix, 0, 58f, aspect, 0.1f, zFar)
 
-            if (showGrid) {
-                GLES30.glUniformMatrix4fv(mvpLocation, 1, false, vpMatrix, 0)
-                GLES30.glBindVertexArray(gridVao)
-                GLES30.glLineWidth(1.5f)
-                GLES30.glDrawArrays(GLES30.GL_LINES, 0, gridVertexCount)
+        Matrix.setIdentityM(viewMatrix, 0)
+        Matrix.rotateM(viewMatrix, 0, -pitchDeg, 1f, 0f, 0f)
+        Matrix.rotateM(viewMatrix, 0, yawDeg, 0f, 1f, 0f)
+        Matrix.translateM(viewMatrix, 0, -posX, -posY, -posZ)
+        Matrix.multiplyMM(vpMatrix, 0, projMatrix, 0, viewMatrix, 0)
+
+        if (showGrid && lineProgram != 0) {
+            GLES30.glUseProgram(lineProgram)
+            GLES30.glUniformMatrix4fv(lineMvpLoc, 1, false, vpMatrix, 0)
+            GLES30.glBindVertexArray(gridVao)
+            GLES30.glLineWidth(1.5f)
+            GLES30.glDrawArrays(GLES30.GL_LINES, 0, gridVertexCount)
+        }
+
+        if (hasLoadedBsp) {
+            val mode = renderMode
+            if (mode == RenderMode.WIREFRAME) {
+                if (lineProgram != 0) {
+                    GLES30.glUseProgram(lineProgram)
+                    GLES30.glUniformMatrix4fv(lineMvpLoc, 1, false, vpMatrix, 0)
+                    GLES30.glLineWidth(1f)
+                    for (b in gpuBatches) {
+                        GLES30.glBindVertexArray(b.wireVao)
+                        GLES30.glDrawArrays(GLES30.GL_LINES, 0, b.wireVertexCount)
+                    }
+                }
+            } else if (bspProgram != 0) {
+                GLES30.glUseProgram(bspProgram)
+                GLES30.glUniformMatrix4fv(bspMvpLoc, 1, false, vpMatrix, 0)
+                GLES30.glUniform3f(bspLightDirLoc, 0.45f, 0.78f, 0.43f)
+                GLES30.glUniform1i(bspTexLoc, 0)
+                GLES30.glUniform1f(bspFogEndLoc, zFar)
+
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                for (b in gpuBatches) {
+                    val tex = gpuTextures[b.textureKey]
+                    val useTex = mode == RenderMode.TEXTURED && tex != null
+                    if (useTex && tex != null) {
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex.id)
+                        GLES30.glUniform1i(bspUseTexLoc, 1)
+                        GLES30.glUniform2f(
+                            bspUvScaleLoc,
+                            256f / max(1, tex.width),
+                            256f / max(1, tex.height)
+                        )
+                        GLES30.glUniform1i(bspMaskedLoc, if (b.masked || tex.masked) 1 else 0)
+                    } else {
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+                        GLES30.glUniform1i(bspUseTexLoc, 0)
+                        GLES30.glUniform2f(bspUvScaleLoc, 1f, 1f)
+                        GLES30.glUniform1i(bspMaskedLoc, 0)
+                    }
+                    GLES30.glUniform3f(
+                        bspBaseColorLoc,
+                        b.fallbackColor[0],
+                        b.fallbackColor[1],
+                        b.fallbackColor[2]
+                    )
+                    GLES30.glUniform1f(bspAlphaLoc, if (b.translucent) 0.68f else 1f)
+
+                    GLES30.glBindVertexArray(b.vao)
+                    GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, b.vertexCount)
+                }
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
             }
-
+        } else if (lineProgram != 0) {
+            GLES30.glUseProgram(lineProgram)
             Matrix.setIdentityM(modelMatrix, 0)
             Matrix.translateM(modelMatrix, 0, 0f, sin(timeSec * 1.4f) * 0.16f, 0f)
             Matrix.rotateM(modelMatrix, 0, Math.toDegrees((timeSec * 0.55f).toDouble()).toFloat(), 0f, 1f, 0f)
             Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
-            GLES30.glUniformMatrix4fv(mvpLocation, 1, false, mvpMatrix, 0)
+            GLES30.glUniformMatrix4fv(lineMvpLoc, 1, false, mvpMatrix, 0)
             GLES30.glBindVertexArray(rigVao)
             GLES30.glLineWidth(2f)
             GLES30.glDrawArrays(GLES30.GL_LINES, 0, rigVertexCount)
-            GLES30.glBindVertexArray(0)
         }
+        GLES30.glBindVertexArray(0)
 
         if (now - lastTelemetryPostNs >= 200_000_000L) {
             lastTelemetryPostNs = now
@@ -220,6 +522,11 @@ class Gles3ViewportRenderer(
                     yawDeg = yawDeg,
                     pitchDeg = pitchDeg,
                     fps = fps,
+                    bspTriangles = activeTriangleCount,
+                    bspBatches = gpuBatches.size,
+                    uploadedTextures = gpuTextures.size,
+                    activeMap = activeMapLabel,
+                    renderMode = renderMode,
                     glVersion = glVersion,
                     glRenderer = glRenderer,
                     glVendor = glVendor,
@@ -242,12 +549,11 @@ class Gles3ViewportRenderer(
             pushLine(gridData, -half.toFloat(), 0f, p, half.toFloat(), 0f, p, r, g, b, a)
             pushLine(gridData, p, 0f, -half.toFloat(), p, 0f, half.toFloat(), r, g, b, a)
         }
-        // RGB coordinate axes
         pushLine(gridData, 0f, 0.02f, 0f, 3f, 0.02f, 0f, 1.0f, 0.36f, 0.42f, 0.95f)
         pushLine(gridData, 0f, 0.02f, 0f, 0f, 3f, 0f, 0.29f, 0.87f, 0.50f, 0.95f)
         pushLine(gridData, 0f, 0.02f, 0f, 0f, 0.02f, 3f, 0.22f, 0.88f, 1.00f, 0.95f)
 
-        gridVertexCount = gridData.size / FLOATS_PER_VERTEX
+        gridVertexCount = gridData.size / LINE_FLOATS_PER_VERTEX
         val (gVao, gVbo) = uploadLineBuffer(gridData.toFloatArray())
         gridVao = gVao
         gridVbo = gVbo
@@ -260,10 +566,57 @@ class Gles3ViewportRenderer(
         pushLine(rigData, -1.15f, 0.70f, 1.15f, 1.15f, 3.00f, -1.15f, 0.22f, 0.88f, 1.00f, 0.35f)
         pushLine(rigData, 1.15f, 0.70f, 1.15f, -1.15f, 3.00f, -1.15f, 0.22f, 0.88f, 1.00f, 0.35f)
 
-        rigVertexCount = rigData.size / FLOATS_PER_VERTEX
+        rigVertexCount = rigData.size / LINE_FLOATS_PER_VERTEX
         val (rVao, rVbo) = uploadLineBuffer(rigData.toFloatArray())
         rigVao = rVao
         rigVbo = rVbo
+    }
+
+    private fun buildWireframeEdges(triVerts: FloatArray, rgb: FloatArray): FloatArray {
+        val triCount = triVerts.size / 24 // 3 verts * 8 floats
+        val out = FloatArray(triCount * 6 * LINE_FLOATS_PER_VERTEX)
+        var dst = 0
+        val r = rgb[0]; val g = rgb[1]; val b = rgb[2]; val a = 0.90f
+        for (t in 0 until triCount) {
+            val s = t * 24
+            val x0 = triVerts[s]; val y0 = triVerts[s + 1]; val z0 = triVerts[s + 2]
+            val x1 = triVerts[s + 8]; val y1 = triVerts[s + 9]; val z1 = triVerts[s + 10]
+            val x2 = triVerts[s + 16]; val y2 = triVerts[s + 17]; val z2 = triVerts[s + 18]
+            out[dst++] = x0; out[dst++] = y0; out[dst++] = z0; out[dst++] = r; out[dst++] = g; out[dst++] = b; out[dst++] = a
+            out[dst++] = x1; out[dst++] = y1; out[dst++] = z1; out[dst++] = r; out[dst++] = g; out[dst++] = b; out[dst++] = a
+            out[dst++] = x1; out[dst++] = y1; out[dst++] = z1; out[dst++] = r; out[dst++] = g; out[dst++] = b; out[dst++] = a
+            out[dst++] = x2; out[dst++] = y2; out[dst++] = z2; out[dst++] = r; out[dst++] = g; out[dst++] = b; out[dst++] = a
+            out[dst++] = x2; out[dst++] = y2; out[dst++] = z2; out[dst++] = r; out[dst++] = g; out[dst++] = b; out[dst++] = a
+            out[dst++] = x0; out[dst++] = y0; out[dst++] = z0; out[dst++] = r; out[dst++] = g; out[dst++] = b; out[dst++] = a
+        }
+        return out
+    }
+
+    private fun uploadBspBatchBuffer(data: FloatArray): Pair<Int, Int> {
+        val vao = IntArray(1)
+        val vbo = IntArray(1)
+        GLES30.glGenVertexArrays(1, vao, 0)
+        GLES30.glGenBuffers(1, vbo, 0)
+
+        val fb: FloatBuffer = ByteBuffer.allocateDirect(data.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .put(data)
+        fb.position(0)
+
+        GLES30.glBindVertexArray(vao[0])
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo[0])
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, data.size * 4, fb, GLES30.GL_STATIC_DRAW)
+
+        val stride = BSP_FLOATS_PER_VERTEX * 4
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, stride, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 3, GLES30.GL_FLOAT, false, stride, 3 * 4)
+        GLES30.glEnableVertexAttribArray(2)
+        GLES30.glVertexAttribPointer(2, 2, GLES30.GL_FLOAT, false, stride, 6 * 4)
+        GLES30.glBindVertexArray(0)
+        return vao[0] to vbo[0]
     }
 
     private fun uploadLineBuffer(data: FloatArray): Pair<Int, Int> {
@@ -282,7 +635,7 @@ class Gles3ViewportRenderer(
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo[0])
         GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, data.size * 4, fb, GLES30.GL_STATIC_DRAW)
 
-        val stride = FLOATS_PER_VERTEX * 4
+        val stride = LINE_FLOATS_PER_VERTEX * 4
         GLES30.glEnableVertexAttribArray(0)
         GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, stride, 0)
         GLES30.glEnableVertexAttribArray(1)
@@ -359,8 +712,10 @@ class Gles3ViewportRenderer(
     }
 
     companion object {
-        private const val FLOATS_PER_VERTEX = 7
-        private const val VERTEX_SHADER = """#version 300 es
+        private const val LINE_FLOATS_PER_VERTEX = 7
+        private const val BSP_FLOATS_PER_VERTEX = 8
+
+        private const val LINE_VERTEX_SHADER = """#version 300 es
 precision highp float;
 layout(location = 0) in vec3 aPosition;
 layout(location = 1) in vec4 aColor;
@@ -370,12 +725,65 @@ void main() {
     gl_Position = uMvp * vec4(aPosition, 1.0);
     vColor = aColor;
 }"""
-        private const val FRAGMENT_SHADER = """#version 300 es
+
+        private const val LINE_FRAGMENT_SHADER = """#version 300 es
 precision mediump float;
 in vec4 vColor;
 out vec4 fragColor;
 void main() {
     fragColor = vColor;
+}"""
+
+        private const val BSP_VERTEX_SHADER = """#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPosition;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aTexCoord;
+uniform mat4 uMvp;
+uniform vec2 uUvScale;
+out vec3 vNormal;
+out vec2 vUv;
+out float vDepth;
+void main() {
+    vec4 clipPos = uMvp * vec4(aPosition, 1.0);
+    gl_Position = clipPos;
+    vNormal = aNormal;
+    vUv = aTexCoord * uUvScale;
+    vDepth = clipPos.w;
+}"""
+
+        private const val BSP_FRAGMENT_SHADER = """#version 300 es
+precision mediump float;
+in vec3 vNormal;
+in vec2 vUv;
+in float vDepth;
+uniform sampler2D uTexture;
+uniform int uUseTexture;
+uniform vec3 uBaseColor;
+uniform vec3 uLightDir;
+uniform int uMasked;
+uniform float uAlpha;
+uniform float uFogEnd;
+out vec4 fragColor;
+void main() {
+    vec3 albedo = uBaseColor;
+    float alpha = uAlpha;
+    if (uUseTexture != 0) {
+        vec4 texSample = texture(uTexture, vUv);
+        if (uMasked != 0 && texSample.a < 0.5) {
+            discard;
+        }
+        albedo = texSample.rgb;
+        alpha = uAlpha * (uMasked != 0 ? 1.0 : texSample.a);
+    }
+    vec3 n = normalize(vNormal);
+    vec3 l = normalize(uLightDir);
+    float ndotl = abs(dot(n, l));
+    float shade = 0.42 + 0.58 * ndotl;
+    vec3 lit = albedo * shade;
+    vec3 fogColor = vec3(0.039, 0.059, 0.078);
+    float fogFactor = clamp((vDepth - uFogEnd * 0.35) / max(1.0, uFogEnd * 0.65), 0.0, 0.72);
+    fragColor = vec4(mix(lit, fogColor, fogFactor), alpha);
 }"""
     }
 }

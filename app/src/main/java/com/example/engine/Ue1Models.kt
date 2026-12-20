@@ -95,6 +95,120 @@ data class Ue1PackageReport(
             licenseeVersion == ENFORCER_TARGET_LICENSEE_VERSION
 }
 
+enum class RenderMode(val nativeValue: Int, val label: String) {
+    TEXTURED(0, "Textured"),
+    SOLID_LIT(1, "Solid"),
+    WIREFRAME(2, "Wire");
+
+    fun next(): RenderMode = when (this) {
+        TEXTURED -> SOLID_LIT
+        SOLID_LIT -> WIREFRAME
+        WIREFRAME -> TEXTURED
+    }
+}
+
+data class Vec3f(
+    val x: Float = 0f,
+    val y: Float = 0f,
+    val z: Float = 0f
+)
+
+data class BspMaterialBatch(
+    val textureKey: String,
+    val textureRef: Int,
+    val polyFlags: UInt,
+    val masked: Boolean,
+    val translucent: Boolean,
+    val twoSided: Boolean,
+    /** Interleaved triangle vertices: x, y, z, nx, ny, nz, u, v (8 floats per vertex). */
+    val interleavedVertices: FloatArray
+) {
+    val vertexCount: Int get() = interleavedVertices.size / 8
+    val triangleCount: Int get() = vertexCount / 3
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is BspMaterialBatch) return false
+        return textureKey == other.textureKey &&
+            textureRef == other.textureRef &&
+            polyFlags == other.polyFlags &&
+            masked == other.masked &&
+            translucent == other.translucent &&
+            twoSided == other.twoSided &&
+            interleavedVertices.contentEquals(other.interleavedVertices)
+    }
+
+    override fun hashCode(): Int {
+        var result = textureKey.hashCode()
+        result = 31 * result + textureRef
+        result = 31 * result + polyFlags.hashCode()
+        result = 31 * result + interleavedVertices.contentHashCode()
+        return result
+    }
+}
+
+data class BspScene(
+    val mapLabel: String,
+    val vectorCount: Int,
+    val pointCount: Int,
+    val nodeCount: Int,
+    val surfCount: Int,
+    val triangleCount: Int,
+    val boundsMin: Vec3f,
+    val boundsMax: Vec3f,
+    val boundsCenter: Vec3f,
+    val boundsRadius: Float,
+    val batches: List<BspMaterialBatch>,
+    val referencedPackages: List<String> = emptyList()
+)
+
+data class Ue1Palette(
+    val name: String,
+    /** Packed ARGB integers (0xAARRGGBB) or RGBA colors decoded from UPalette. */
+    val rgbaBytes: ByteArray
+) {
+    val colorCount: Int get() = rgbaBytes.size / 4
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is Ue1Palette) return false
+        return name == other.name && rgbaBytes.contentEquals(other.rgbaBytes)
+    }
+
+    override fun hashCode(): Int = 31 * name.hashCode() + rgbaBytes.contentHashCode()
+}
+
+data class Ue1DecodedTexture(
+    val name: String,
+    val key: String,
+    val width: Int,
+    val height: Int,
+    val masked: Boolean,
+    val format: Int,
+    val rgbaPixels: ByteArray,
+    val paletteName: String = ""
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is Ue1DecodedTexture) return false
+        return name == other.name &&
+            key == other.key &&
+            width == other.width &&
+            height == other.height &&
+            masked == other.masked &&
+            format == other.format &&
+            rgbaPixels.contentEquals(other.rgbaPixels)
+    }
+
+    override fun hashCode(): Int {
+        var result = key.hashCode()
+        result = 31 * result + width
+        result = 31 * result + height
+        result = 31 * result + rgbaPixels.contentHashCode()
+        return result
+    }
+}
+
 data class EngineTelemetry(
     val posX: Float = 0f,
     val posY: Float = 2.6f,
@@ -102,6 +216,11 @@ data class EngineTelemetry(
     val yawDeg: Float = 0f,
     val pitchDeg: Float = -16f,
     val fps: Float = 0f,
+    val bspTriangles: Int = 0,
+    val bspBatches: Int = 0,
+    val uploadedTextures: Int = 0,
+    val activeMap: String = "",
+    val renderMode: RenderMode = RenderMode.TEXTURED,
     val glVersion: String = "Initializing…",
     val glRenderer: String = "OpenGL ES 3.0",
     val glVendor: String = "",

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <vector>
 
 namespace enforcer {
@@ -14,7 +15,7 @@ namespace {
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kDegToRad = kPi / 180.0f;
 
-constexpr const char* kVertexShaderSrc = R"(#version 300 es
+constexpr const char* kLineVertexShaderSrc = R"(#version 300 es
 precision highp float;
 layout(location = 0) in vec3 aPosition;
 layout(location = 1) in vec4 aColor;
@@ -26,7 +27,7 @@ void main() {
 }
 )";
 
-constexpr const char* kFragmentShaderSrc = R"(#version 300 es
+constexpr const char* kLineFragmentShaderSrc = R"(#version 300 es
 precision mediump float;
 in vec4 vColor;
 out vec4 fragColor;
@@ -35,12 +36,66 @@ void main() {
 }
 )";
 
-struct Vertex {
+constexpr const char* kBspVertexShaderSrc = R"(#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPosition;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aTexCoord;
+uniform mat4 uMvp;
+uniform vec2 uUvScale;
+out vec3 vNormal;
+out vec2 vUv;
+out float vDepth;
+void main() {
+    vec4 clipPos = uMvp * vec4(aPosition, 1.0);
+    gl_Position = clipPos;
+    vNormal = aNormal;
+    vUv = aTexCoord * uUvScale;
+    vDepth = clipPos.w;
+}
+)";
+
+constexpr const char* kBspFragmentShaderSrc = R"(#version 300 es
+precision mediump float;
+in vec3 vNormal;
+in vec2 vUv;
+in float vDepth;
+uniform sampler2D uTexture;
+uniform int uUseTexture;
+uniform vec3 uBaseColor;
+uniform vec3 uLightDir;
+uniform int uMasked;
+uniform float uAlpha;
+uniform float uFogEnd;
+out vec4 fragColor;
+void main() {
+    vec3 albedo = uBaseColor;
+    float alpha = uAlpha;
+    if (uUseTexture != 0) {
+        vec4 texSample = texture(uTexture, vUv);
+        if (uMasked != 0 && texSample.a < 0.5) {
+            discard;
+        }
+        albedo = texSample.rgb;
+        alpha = uAlpha * (uMasked != 0 ? 1.0 : texSample.a);
+    }
+    vec3 n = normalize(vNormal);
+    vec3 l = normalize(uLightDir);
+    float ndotl = abs(dot(n, l));
+    float shade = 0.42 + 0.58 * ndotl;
+    vec3 lit = albedo * shade;
+    vec3 fogColor = vec3(0.039, 0.059, 0.078);
+    float fogFactor = clamp((vDepth - uFogEnd * 0.35) / max(1.0, uFogEnd * 0.65), 0.0, 0.72);
+    fragColor = vec4(mix(lit, fogColor, fogFactor), alpha);
+}
+)";
+
+struct LineVertex {
     float x, y, z;
     float r, g, b, a;
 };
 
-void push_line(std::vector<Vertex>& out,
+void push_line(std::vector<LineVertex>& out,
                float x0, float y0, float z0,
                float x1, float y1, float z1,
                float r, float g, float b, float a) {
@@ -48,23 +103,20 @@ void push_line(std::vector<Vertex>& out,
     out.push_back({x1, y1, z1, r, g, b, a});
 }
 
-void push_box(std::vector<Vertex>& out,
+void push_box(std::vector<LineVertex>& out,
               float hx, float hy, float hz,
               float cy,
               float r, float g, float b, float a) {
     const float y0 = cy - hy;
     const float y1 = cy + hy;
-    // Bottom rectangle
     push_line(out, -hx, y0, -hz, hx, y0, -hz, r, g, b, a);
     push_line(out, hx, y0, -hz, hx, y0, hz, r, g, b, a);
     push_line(out, hx, y0, hz, -hx, y0, hz, r, g, b, a);
     push_line(out, -hx, y0, hz, -hx, y0, -hz, r, g, b, a);
-    // Top rectangle
     push_line(out, -hx, y1, -hz, hx, y1, -hz, r, g, b, a);
     push_line(out, hx, y1, -hz, hx, y1, hz, r, g, b, a);
     push_line(out, hx, y1, hz, -hx, y1, hz, r, g, b, a);
     push_line(out, -hx, y1, hz, -hx, y1, -hz, r, g, b, a);
-    // Vertical edges
     push_line(out, -hx, y0, -hz, -hx, y1, -hz, r, g, b, a);
     push_line(out, hx, y0, -hz, hx, y1, -hz, r, g, b, a);
     push_line(out, hx, y0, hz, hx, y1, hz, r, g, b, a);
@@ -82,7 +134,24 @@ Gles3Renderer::~Gles3Renderer() {
     release_gl_resources();
 }
 
+void Gles3Renderer::release_bsp_resources() noexcept {
+    for (auto& batch : gpu_batches_) {
+        if (batch.vbo != 0) glDeleteBuffers(1, &batch.vbo);
+        if (batch.vao != 0) glDeleteVertexArrays(1, &batch.vao);
+        if (batch.wire_vbo != 0) glDeleteBuffers(1, &batch.wire_vbo);
+        if (batch.wire_vao != 0) glDeleteVertexArrays(1, &batch.wire_vao);
+    }
+    gpu_batches_.clear();
+
+    for (auto& [_, tex] : gpu_textures_) {
+        if (tex.id != 0) glDeleteTextures(1, &tex.id);
+    }
+    gpu_textures_.clear();
+    has_loaded_bsp_ = false;
+}
+
 void Gles3Renderer::release_gl_resources() noexcept {
+    release_bsp_resources();
     if (vbo_grid_ != 0) {
         glDeleteBuffers(1, &vbo_grid_);
         vbo_grid_ = 0;
@@ -99,9 +168,13 @@ void Gles3Renderer::release_gl_resources() noexcept {
         glDeleteVertexArrays(1, &vao_rig_);
         vao_rig_ = 0;
     }
-    if (program_ != 0) {
-        glDeleteProgram(program_);
-        program_ = 0;
+    if (line_program_ != 0) {
+        glDeleteProgram(line_program_);
+        line_program_ = 0;
+    }
+    if (bsp_program_ != 0) {
+        glDeleteProgram(bsp_program_);
+        bsp_program_ = 0;
     }
 }
 
@@ -148,9 +221,20 @@ GLuint Gles3Renderer::link_program(const char* vs_src, const char* fs_src) {
     return prog;
 }
 
+std::array<float, 3> Gles3Renderer::deterministic_color(const std::string& key) noexcept {
+    std::uint32_t hash = 2166136261U;
+    for (unsigned char c : key) {
+        hash ^= c;
+        hash *= 16777619U;
+    }
+    const float r = 0.28f + static_cast<float>(hash & 0xFFU) / 255.0f * 0.48f;
+    const float g = 0.34f + static_cast<float>((hash >> 8U) & 0xFFU) / 255.0f * 0.46f;
+    const float b = 0.42f + static_cast<float>((hash >> 16U) & 0xFFU) / 255.0f * 0.44f;
+    return {r, g, b};
+}
+
 void Gles3Renderer::build_scene_buffers() {
-    // Ground tactical grid + UE1 coordinate axes
-    std::vector<Vertex> grid_verts;
+    std::vector<LineVertex> grid_verts;
     constexpr int kHalfExtent = 16;
     for (int i = -kHalfExtent; i <= kHalfExtent; ++i) {
         const bool major = (i % 4 == 0);
@@ -164,7 +248,6 @@ void Gles3Renderer::build_scene_buffers() {
         push_line(grid_verts, p, 0.0f, -static_cast<float>(kHalfExtent),
                   p, 0.0f, static_cast<float>(kHalfExtent), r, g, b, alpha);
     }
-    // RGB origin axes
     push_line(grid_verts, 0.0f, 0.02f, 0.0f, 3.0f, 0.02f, 0.0f, 1.0f, 0.36f, 0.42f, 0.95f);
     push_line(grid_verts, 0.0f, 0.02f, 0.0f, 0.0f, 3.0f, 0.0f, 0.29f, 0.87f, 0.50f, 0.95f);
     push_line(grid_verts, 0.0f, 0.02f, 0.0f, 0.0f, 0.02f, 3.0f, 0.22f, 0.88f, 1.00f, 0.95f);
@@ -174,18 +257,17 @@ void Gles3Renderer::build_scene_buffers() {
     glGenBuffers(1, &vbo_grid_);
     glBindVertexArray(vao_grid_);
     glBindBuffer(GL_ARRAY_BUFFER, vbo_grid_);
-    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(grid_verts.size() * sizeof(Vertex)),
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(grid_verts.size() * sizeof(LineVertex)),
                  grid_verts.data(), GL_STATIC_DRAW);
     glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(0));
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(LineVertex), reinterpret_cast<void*>(0));
     glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(3 * sizeof(float)));
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(LineVertex),
+                          reinterpret_cast<void*>(3 * sizeof(float)));
 
-    // Reference UE1 actor bounding volume rig (nested wireframe shells)
-    std::vector<Vertex> rig_verts;
+    std::vector<LineVertex> rig_verts;
     push_box(rig_verts, 1.15f, 1.15f, 1.15f, 1.85f, 0.22f, 0.88f, 1.00f, 0.92f);
     push_box(rig_verts, 0.58f, 0.58f, 0.58f, 1.85f, 1.00f, 0.71f, 0.28f, 0.95f);
-    // Diagonal brace cross-lines
     push_line(rig_verts, -1.15f, 0.70f, -1.15f, 1.15f, 3.00f, 1.15f, 0.22f, 0.88f, 1.00f, 0.35f);
     push_line(rig_verts, 1.15f, 0.70f, -1.15f, -1.15f, 3.00f, 1.15f, 0.22f, 0.88f, 1.00f, 0.35f);
     push_line(rig_verts, -1.15f, 0.70f, 1.15f, 1.15f, 3.00f, -1.15f, 0.22f, 0.88f, 1.00f, 0.35f);
@@ -196,12 +278,13 @@ void Gles3Renderer::build_scene_buffers() {
     glGenBuffers(1, &vbo_rig_);
     glBindVertexArray(vao_rig_);
     glBindBuffer(GL_ARRAY_BUFFER, vbo_rig_);
-    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(rig_verts.size() * sizeof(Vertex)),
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(rig_verts.size() * sizeof(LineVertex)),
                  rig_verts.data(), GL_STATIC_DRAW);
     glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(0));
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(LineVertex), reinterpret_cast<void*>(0));
     glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(3 * sizeof(float)));
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(LineVertex),
+                          reinterpret_cast<void*>(3 * sizeof(float)));
 
     glBindVertexArray(0);
 }
@@ -212,11 +295,26 @@ void Gles3Renderer::on_surface_created() {
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDisable(GL_CULL_FACE);
 
-    program_ = link_program(kVertexShaderSrc, kFragmentShaderSrc);
-    if (program_ != 0) {
-        mvp_loc_ = glGetUniformLocation(program_, "uMvp");
+    line_program_ = link_program(kLineVertexShaderSrc, kLineFragmentShaderSrc);
+    if (line_program_ != 0) {
+        line_mvp_loc_ = glGetUniformLocation(line_program_, "uMvp");
     }
+
+    bsp_program_ = link_program(kBspVertexShaderSrc, kBspFragmentShaderSrc);
+    if (bsp_program_ != 0) {
+        bsp_mvp_loc_ = glGetUniformLocation(bsp_program_, "uMvp");
+        bsp_uv_scale_loc_ = glGetUniformLocation(bsp_program_, "uUvScale");
+        bsp_use_tex_loc_ = glGetUniformLocation(bsp_program_, "uUseTexture");
+        bsp_tex_loc_ = glGetUniformLocation(bsp_program_, "uTexture");
+        bsp_base_color_loc_ = glGetUniformLocation(bsp_program_, "uBaseColor");
+        bsp_light_dir_loc_ = glGetUniformLocation(bsp_program_, "uLightDir");
+        bsp_masked_loc_ = glGetUniformLocation(bsp_program_, "uMasked");
+        bsp_alpha_loc_ = glGetUniformLocation(bsp_program_, "uAlpha");
+        bsp_fog_end_loc_ = glGetUniformLocation(bsp_program_, "uFogEnd");
+    }
+
     build_scene_buffers();
 
     const char* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
@@ -253,13 +351,176 @@ void Gles3Renderer::set_look_input(float yaw_delta, float pitch_delta) noexcept 
     look_y_ = std::clamp(pitch_delta, -1.0f, 1.0f);
 }
 
+void Gles3Renderer::set_render_mode(RenderMode mode) noexcept {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    render_mode_ = mode;
+    telemetry_.render_mode = static_cast<int>(mode);
+}
+
+void Gles3Renderer::apply_frame_camera_locked(const Vec3f& center, float radius) noexcept {
+    const float dist = std::clamp(radius * 1.45f, 6.0f, 64.0f);
+    telemetry_.pos_x = center.x;
+    telemetry_.pos_y = center.y + dist * 0.38f;
+    telemetry_.pos_z = center.z + dist * 0.92f;
+    telemetry_.yaw_deg = 0.0f;
+    telemetry_.pitch_deg = -22.0f;
+}
+
+void Gles3Renderer::frame_camera_to_bounds(const Vec3f& center, float radius) noexcept {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    active_bounds_center_ = center;
+    active_bounds_radius_ = std::max(1.0f, radius);
+    apply_frame_camera_locked(active_bounds_center_, active_bounds_radius_);
+}
+
 void Gles3Renderer::reset_camera() noexcept {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    telemetry_.pos_x = 0.0f;
-    telemetry_.pos_y = 2.6f;
-    telemetry_.pos_z = 8.4f;
-    telemetry_.yaw_deg = 0.0f;
-    telemetry_.pitch_deg = -16.0f;
+    if (has_loaded_bsp_) {
+        apply_frame_camera_locked(active_bounds_center_, active_bounds_radius_);
+    } else {
+        telemetry_.pos_x = 0.0f;
+        telemetry_.pos_y = 2.6f;
+        telemetry_.pos_z = 8.4f;
+        telemetry_.yaw_deg = 0.0f;
+        telemetry_.pitch_deg = -16.0f;
+    }
+}
+
+void Gles3Renderer::set_bsp_scene(BspScene scene, std::vector<Ue1DecodedTexture> textures) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    pending_scene_ = std::move(scene);
+    pending_textures_ = std::move(textures);
+    has_pending_bsp_ = true;
+    pending_clear_bsp_ = false;
+}
+
+void Gles3Renderer::clear_bsp_scene() {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    pending_clear_bsp_ = true;
+    has_pending_bsp_ = false;
+    pending_scene_ = {};
+    pending_textures_.clear();
+}
+
+void Gles3Renderer::process_pending_scene_locked() {
+    if (pending_clear_bsp_) {
+        release_bsp_resources();
+        pending_clear_bsp_ = false;
+        telemetry_.bsp_triangles = 0;
+        telemetry_.bsp_batches = 0;
+        telemetry_.uploaded_textures = 0;
+        telemetry_.active_map.clear();
+        return;
+    }
+    if (!has_pending_bsp_) {
+        return;
+    }
+
+    release_bsp_resources();
+    BspScene scene = std::move(pending_scene_);
+    std::vector<Ue1DecodedTexture> textures = std::move(pending_textures_);
+    has_pending_bsp_ = false;
+
+    for (const auto& tex : textures) {
+        if (tex.width <= 0 || tex.height <= 0 || tex.rgba_pixels.empty()) continue;
+        const std::size_t expected = static_cast<std::size_t>(tex.width) *
+                                     static_cast<std::size_t>(tex.height) * 4U;
+        if (tex.rgba_pixels.size() < expected) continue;
+
+        GLuint tex_id = 0;
+        glGenTextures(1, &tex_id);
+        glBindTexture(GL_TEXTURE_2D, tex_id);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA8,
+            tex.width,
+            tex.height,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            tex.rgba_pixels.data()
+        );
+        glGenerateMipmap(GL_TEXTURE_2D);
+        gpu_textures_[tex.key] = GpuTexture{tex_id, tex.width, tex.height, tex.masked};
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    gpu_batches_.reserve(scene.batches.size());
+    for (const auto& batch : scene.batches) {
+        if (batch.vertices.empty()) continue;
+        GpuBspBatch gpu{};
+        gpu.texture_key = batch.texture_key;
+        gpu.fallback_color = deterministic_color(batch.texture_key);
+        gpu.masked = batch.masked;
+        gpu.translucent = batch.translucent;
+        gpu.two_sided = batch.two_sided;
+        gpu.vertex_count = static_cast<GLsizei>(batch.vertices.size());
+
+        glGenVertexArrays(1, &gpu.vao);
+        glGenBuffers(1, &gpu.vbo);
+        glBindVertexArray(gpu.vao);
+        glBindBuffer(GL_ARRAY_BUFFER, gpu.vbo);
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(batch.vertices.size() * sizeof(BspVertex)),
+                     batch.vertices.data(), GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(BspVertex),
+                              reinterpret_cast<void*>(offsetof(BspVertex, x)));
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(BspVertex),
+                              reinterpret_cast<void*>(offsetof(BspVertex, nx)));
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(BspVertex),
+                              reinterpret_cast<void*>(offsetof(BspVertex, u)));
+
+        std::vector<LineVertex> edges;
+        edges.reserve(batch.vertices.size() * 2);
+        const auto c = gpu.fallback_color;
+        for (std::size_t i = 0; i + 2 < batch.vertices.size(); i += 3) {
+            const auto& v0 = batch.vertices[i];
+            const auto& v1 = batch.vertices[i + 1];
+            const auto& v2 = batch.vertices[i + 2];
+            push_line(edges, v0.x, v0.y, v0.z, v1.x, v1.y, v1.z, c[0], c[1], c[2], 0.90f);
+            push_line(edges, v1.x, v1.y, v1.z, v2.x, v2.y, v2.z, c[0], c[1], c[2], 0.90f);
+            push_line(edges, v2.x, v2.y, v2.z, v0.x, v0.y, v0.z, c[0], c[1], c[2], 0.90f);
+        }
+        gpu.wire_vertex_count = static_cast<GLsizei>(edges.size());
+        glGenVertexArrays(1, &gpu.wire_vao);
+        glGenBuffers(1, &gpu.wire_vbo);
+        glBindVertexArray(gpu.wire_vao);
+        glBindBuffer(GL_ARRAY_BUFFER, gpu.wire_vbo);
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(edges.size() * sizeof(LineVertex)),
+                     edges.data(), GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(LineVertex), reinterpret_cast<void*>(0));
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(LineVertex),
+                              reinterpret_cast<void*>(3 * sizeof(float)));
+
+        gpu_batches_.push_back(std::move(gpu));
+    }
+    glBindVertexArray(0);
+
+    has_loaded_bsp_ = !gpu_batches_.empty();
+    active_bounds_center_ = scene.bounds_center;
+    active_bounds_radius_ = std::max(1.0f, scene.bounds_radius);
+    if (has_loaded_bsp_) {
+        apply_frame_camera_locked(active_bounds_center_, active_bounds_radius_);
+    }
+    telemetry_.bsp_triangles = scene.triangle_count;
+    telemetry_.bsp_batches = gpu_batches_.size();
+    telemetry_.uploaded_textures = gpu_textures_.size();
+    telemetry_.active_map = scene.map_label;
+
+    ENF_LOGI("Uploaded BSP '%s': %zu tris, %zu batches, %zu P8 textures",
+             scene.map_label.c_str(), scene.triangle_count, gpu_batches_.size(), gpu_textures_.size());
 }
 
 CameraTelemetry Gles3Renderer::telemetry() const {
@@ -294,13 +555,12 @@ std::array<float, 16> Gles3Renderer::multiply(const std::array<float, 16>& a,
 }
 
 std::array<float, 16> Gles3Renderer::translation(float x, float y, float z) noexcept {
-    std::array<float, 16> m{
+    return {
         1, 0, 0, 0,
         0, 1, 0, 0,
         0, 0, 1, 0,
         x, y, z, 1
     };
-    return m;
 }
 
 std::array<float, 16> Gles3Renderer::rotation_x(float rad) noexcept {
@@ -331,9 +591,17 @@ void Gles3Renderer::on_draw_frame() {
     last_frame_ns_ = now;
     dt = std::clamp(dt, 0.0f, 0.05f);
 
-    float pos_x, pos_y, pos_z, yaw_deg, pitch_deg;
+    float pos_x = 0.0f, pos_y = 0.0f, pos_z = 0.0f, yaw_deg = 0.0f, pitch_deg = 0.0f;
+    RenderMode mode = RenderMode::Textured;
+    float bounds_radius = 10.0f;
+    bool has_bsp = false;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        process_pending_scene_locked();
+        has_bsp = has_loaded_bsp_;
+        bounds_radius = active_bounds_radius_;
+        mode = render_mode_;
+
         ++fps_frames_;
         const std::int64_t elapsed = now - fps_window_start_ns_;
         if (elapsed >= 500'000'000LL) {
@@ -350,10 +618,10 @@ void Gles3Renderer::on_draw_frame() {
             const float yaw_rad = telemetry_.yaw_deg * kDegToRad;
             const float sin_y = std::sin(yaw_rad);
             const float cos_y = std::cos(yaw_rad);
-            constexpr float kMoveSpeed = 6.5f;
+            const float move_speed = has_bsp ? std::clamp(bounds_radius * 0.65f, 6.5f, 36.0f) : 6.5f;
 
-            telemetry_.pos_x += (move_x_ * cos_y + move_y_ * sin_y) * kMoveSpeed * dt;
-            telemetry_.pos_z += (move_x_ * sin_y - move_y_ * cos_y) * kMoveSpeed * dt;
+            telemetry_.pos_x += (move_x_ * cos_y + move_y_ * sin_y) * move_speed * dt;
+            telemetry_.pos_z += (move_x_ * sin_y - move_y_ * cos_y) * move_speed * dt;
         }
 
         pos_x = telemetry_.pos_x;
@@ -364,36 +632,83 @@ void Gles3Renderer::on_draw_frame() {
     }
 
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    if (program_ == 0) {
-        return;
-    }
 
     const float aspect = static_cast<float>(width_) / static_cast<float>(height_);
-    const auto proj = perspective(58.0f * kDegToRad, aspect, 0.1f, 120.0f);
+    const float z_far = has_bsp ? std::max(260.0f, bounds_radius * 6.0f) : 120.0f;
+    const auto proj = perspective(58.0f * kDegToRad, aspect, 0.1f, z_far);
     const auto view = multiply(
         rotation_x(-pitch_deg * kDegToRad),
         multiply(rotation_y(yaw_deg * kDegToRad), translation(-pos_x, -pos_y, -pos_z))
     );
     const auto vp = multiply(proj, view);
 
-    glUseProgram(program_);
-
-    if (show_grid_) {
-        glUniformMatrix4fv(mvp_loc_, 1, GL_FALSE, vp.data());
+    if (show_grid_ && line_program_ != 0) {
+        glUseProgram(line_program_);
+        glUniformMatrix4fv(line_mvp_loc_, 1, GL_FALSE, vp.data());
         glBindVertexArray(vao_grid_);
         glLineWidth(1.5f);
         glDrawArrays(GL_LINES, 0, grid_vertex_count_);
     }
 
-    const auto rig_model = multiply(
-        translation(0.0f, std::sin(time_sec_ * 1.4f) * 0.16f, 0.0f),
-        rotation_y(time_sec_ * 0.55f)
-    );
-    const auto rig_mvp = multiply(vp, rig_model);
-    glUniformMatrix4fv(mvp_loc_, 1, GL_FALSE, rig_mvp.data());
-    glBindVertexArray(vao_rig_);
-    glLineWidth(2.0f);
-    glDrawArrays(GL_LINES, 0, rig_vertex_count_);
+    if (has_bsp) {
+        if (mode == RenderMode::Wireframe) {
+            if (line_program_ != 0) {
+                glUseProgram(line_program_);
+                glUniformMatrix4fv(line_mvp_loc_, 1, GL_FALSE, vp.data());
+                glLineWidth(1.0f);
+                for (const auto& batch : gpu_batches_) {
+                    glBindVertexArray(batch.wire_vao);
+                    glDrawArrays(GL_LINES, 0, batch.wire_vertex_count);
+                }
+            }
+        } else if (bsp_program_ != 0) {
+            glUseProgram(bsp_program_);
+            glUniformMatrix4fv(bsp_mvp_loc_, 1, GL_FALSE, vp.data());
+            glUniform3f(bsp_light_dir_loc_, 0.45f, 0.78f, 0.43f);
+            glUniform1i(bsp_tex_loc_, 0);
+            glUniform1f(bsp_fog_end_loc_, z_far);
+
+            glActiveTexture(GL_TEXTURE0);
+            for (const auto& batch : gpu_batches_) {
+                const auto tex_it = gpu_textures_.find(batch.texture_key);
+                const bool use_tex = (mode == RenderMode::Textured && tex_it != gpu_textures_.end());
+                if (use_tex) {
+                    const auto& tex = tex_it->second;
+                    glBindTexture(GL_TEXTURE_2D, tex.id);
+                    glUniform1i(bsp_use_tex_loc_, 1);
+                    glUniform2f(bsp_uv_scale_loc_,
+                                256.0f / static_cast<float>(std::max(1, tex.width)),
+                                256.0f / static_cast<float>(std::max(1, tex.height)));
+                    glUniform1i(bsp_masked_loc_, (batch.masked || tex.masked) ? 1 : 0);
+                } else {
+                    glBindTexture(GL_TEXTURE_2D, 0);
+                    glUniform1i(bsp_use_tex_loc_, 0);
+                    glUniform2f(bsp_uv_scale_loc_, 1.0f, 1.0f);
+                    glUniform1i(bsp_masked_loc_, 0);
+                }
+                glUniform3f(bsp_base_color_loc_,
+                            batch.fallback_color[0],
+                            batch.fallback_color[1],
+                            batch.fallback_color[2]);
+                glUniform1f(bsp_alpha_loc_, batch.translucent ? 0.68f : 1.0f);
+
+                glBindVertexArray(batch.vao);
+                glDrawArrays(GL_TRIANGLES, 0, batch.vertex_count);
+            }
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
+    } else if (line_program_ != 0) {
+        glUseProgram(line_program_);
+        const auto rig_model = multiply(
+            translation(0.0f, std::sin(time_sec_ * 1.4f) * 0.16f, 0.0f),
+            rotation_y(time_sec_ * 0.55f)
+        );
+        const auto rig_mvp = multiply(vp, rig_model);
+        glUniformMatrix4fv(line_mvp_loc_, 1, GL_FALSE, rig_mvp.data());
+        glBindVertexArray(vao_rig_);
+        glLineWidth(2.0f);
+        glDrawArrays(GL_LINES, 0, rig_vertex_count_);
+    }
 
     glBindVertexArray(0);
 }

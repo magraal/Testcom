@@ -22,6 +22,11 @@ object NativeBridge {
     external fun nativeResolveVfsPath(query: String): String
     external fun nativeParsePackageBytes(bytes: ByteArray, fileLabel: String): String
     external fun nativeParseVfsPackage(virtualPath: String): String
+    external fun nativeLoadBspFromVfs(virtualPath: String): String
+    external fun nativeLoadBspFromBytes(bytes: ByteArray, fileLabel: String): String
+    external fun nativeClearBsp()
+    external fun nativeSetRenderMode(mode: Int)
+    external fun nativeFrameCamera(cx: Float, cy: Float, cz: Float, radius: Float)
     external fun nativeOnSurfaceCreated()
     external fun nativeOnSurfaceChanged(width: Int, height: Int)
     external fun nativeOnDrawFrame()

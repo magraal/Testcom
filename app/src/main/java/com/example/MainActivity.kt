@@ -211,9 +211,14 @@ private fun ActiveTabContent(
             telemetry = state.telemetry,
             showGrid = state.showGrid,
             isPaused = state.isPaused,
+            bspScene = state.activeBspScene,
+            bspTextures = state.activeBspTextures,
+            renderMode = state.renderMode,
             onTelemetryUpdate = viewModel::updateTelemetry,
             onToggleGrid = viewModel::toggleGrid,
-            onTogglePaused = viewModel::togglePaused
+            onTogglePaused = viewModel::togglePaused,
+            onCycleRenderMode = viewModel::cycleRenderMode,
+            onClearBsp = viewModel::clearActiveBsp
         )
         AppTab.VFS -> VfsScreen(
             state = state,
@@ -229,6 +234,7 @@ private fun ActiveTabContent(
             onPickPackageFile = onPickPackage,
             onVerifyFolder = viewModel::verifyFolderPackages,
             onInspectVfsEntry = viewModel::inspectVfsEntry,
+            onLoadBsp = viewModel::loadCurrentPackageBspIntoViewport,
             onFilterChange = viewModel::updatePackageFilter
         )
         AppTab.BUILD -> BuildCockpitScreen(

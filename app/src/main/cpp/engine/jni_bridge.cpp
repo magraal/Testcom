@@ -1,13 +1,19 @@
 #include "engine/common/log.hpp"
 #include "engine/renderer/gles3_renderer.hpp"
+#include "engine/ue1/ue1_bsp.hpp"
 #include "engine/ue1/ue1_package.hpp"
+#include "engine/ue1/ue1_texture.hpp"
 #include "engine/vfs/ue1_vfs.hpp"
 
 #include <jni.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <iterator>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -30,12 +36,91 @@ std::string jstring_to_std(JNIEnv* env, jstring value) {
 jstring std_to_jstring(JNIEnv* env, const std::string& value) {
     return env->NewStringUTF(value.c_str());
 }
+
+std::string json_escape(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+    for (char c : input) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else out.push_back(c);
+    }
+    return out;
+}
+
+std::vector<enforcer::Ue1DecodedTexture> collect_bsp_textures(
+    const std::vector<std::uint8_t>& map_bytes,
+    const enforcer::Ue1Package& map_pkg,
+    const enforcer::BspScene& scene
+) {
+    std::vector<enforcer::Ue1DecodedTexture> all_textures =
+        enforcer::decode_all_p8_textures(map_bytes, map_pkg, "local");
+
+    std::unordered_set<std::string> ext_packages;
+    for (const auto& batch : scene.batches) {
+        const std::size_t dot = batch.texture_key.find('.');
+        if (dot == std::string::npos) continue;
+        const std::string prefix = batch.texture_key.substr(0, dot);
+        if (prefix != "local" && !prefix.empty()) {
+            ext_packages.insert(prefix);
+        }
+    }
+
+    for (const auto& pkg_name : ext_packages) {
+        const auto resolved = g_vfs.resolve("Textures/" + pkg_name + ".utx");
+        if (!resolved.has_value()) continue;
+
+        std::vector<std::uint8_t> utx_bytes;
+        std::string err;
+        if (!g_vfs.read_all_bytes(resolved->virtual_path, utx_bytes, err)) continue;
+
+        enforcer::Ue1Package utx_pkg;
+        if (!utx_pkg.parse(utx_bytes, resolved->virtual_path)) continue;
+
+        auto decoded = enforcer::decode_all_p8_textures(utx_bytes, utx_pkg, pkg_name);
+        all_textures.insert(all_textures.end(),
+                            std::make_move_iterator(decoded.begin()),
+                            std::make_move_iterator(decoded.end()));
+    }
+    return all_textures;
+}
+
+std::string load_bsp_common(const std::vector<std::uint8_t>& bytes, const std::string& label) {
+    enforcer::Ue1Package pkg;
+    if (!pkg.parse(bytes, label)) {
+        return "{\"ok\":false,\"error\":\"" + json_escape(pkg.error()) + "\"}";
+    }
+
+    enforcer::BspScene scene;
+    std::string error;
+    if (!enforcer::extract_bsp_scene(bytes, pkg, scene, error)) {
+        return "{\"ok\":false,\"error\":\"" + json_escape(error) + "\"}";
+    }
+
+    auto textures = collect_bsp_textures(bytes, pkg, scene);
+    const std::size_t tri_count = scene.triangle_count;
+    const std::size_t batch_count = scene.batches.size();
+    const std::size_t tex_count = textures.size();
+    g_renderer.set_bsp_scene(std::move(scene), std::move(textures));
+
+    char buf[256];
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "{\"ok\":true,\"triangles\":%zu,\"batches\":%zu,\"textures\":%zu}",
+        tri_count, batch_count, tex_count
+    );
+    return buf;
+}
+
 } // namespace
 
 extern "C" {
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) {
-    ENF_LOGI("libenforcer_native.so loaded (UE1 build 420 / package v69)");
+    ENF_LOGI("libenforcer_native.so loaded (UE1 build 420 / package v69 + BSP/P8)");
     return JNI_VERSION_1_6;
 }
 
@@ -52,7 +137,7 @@ Java_com_example_engine_NativeBridge_nativeGetBuildInfo(JNIEnv* env, jobject) {
 #endif
     const std::string json = std::string("{\"abi\":\"") + kAbi +
                              "\",\"cppStd\":" + std::to_string(__cplusplus) +
-                             ",\"targetUe1Version\":69,\"targetLicensee\":0}";
+                             ",\"targetUe1Version\":69,\"targetLicensee\":0,\"bspP8\":true}";
     return std_to_jstring(env, json);
 }
 
@@ -108,20 +193,58 @@ Java_com_example_engine_NativeBridge_nativeParseVfsPackage(
     std::vector<std::uint8_t> bytes;
     std::string error;
     if (!g_vfs.read_all_bytes(path, bytes, error)) {
-        std::string escaped;
-        escaped.reserve(error.size());
-        for (char c : error) {
-            if (c == '\\') escaped += "\\\\";
-            else if (c == '"') escaped += "\\\"";
-            else if (c == '\n') escaped += "\\n";
-            else escaped.push_back(c);
-        }
-        return std_to_jstring(env, "{\"valid\":false,\"error\":\"" + escaped + "\"}");
+        return std_to_jstring(env, "{\"valid\":false,\"error\":\"" + json_escape(error) + "\"}");
     }
 
     enforcer::Ue1Package pkg;
     pkg.parse(bytes, path);
     return std_to_jstring(env, pkg.to_json());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_example_engine_NativeBridge_nativeLoadBspFromVfs(
+    JNIEnv* env, jobject, jstring virtual_path
+) {
+    const std::string path = jstring_to_std(env, virtual_path);
+    std::vector<std::uint8_t> bytes;
+    std::string error;
+    if (!g_vfs.read_all_bytes(path, bytes, error)) {
+        return std_to_jstring(env, "{\"ok\":false,\"error\":\"" + json_escape(error) + "\"}");
+    }
+    return std_to_jstring(env, load_bsp_common(bytes, path));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_example_engine_NativeBridge_nativeLoadBspFromBytes(
+    JNIEnv* env, jobject, jbyteArray bytes, jstring file_label
+) {
+    if (!bytes) {
+        return std_to_jstring(env, "{\"ok\":false,\"error\":\"Null byte buffer\"}");
+    }
+    const jsize length = env->GetArrayLength(bytes);
+    std::vector<std::uint8_t> buffer(static_cast<std::size_t>(length));
+    if (length > 0) {
+        env->GetByteArrayRegion(bytes, 0, length, reinterpret_cast<jbyte*>(buffer.data()));
+    }
+    return std_to_jstring(env, load_bsp_common(buffer, jstring_to_std(env, file_label)));
+}
+
+JNIEXPORT void JNICALL
+Java_com_example_engine_NativeBridge_nativeClearBsp(JNIEnv*, jobject) {
+    g_renderer.clear_bsp_scene();
+}
+
+JNIEXPORT void JNICALL
+Java_com_example_engine_NativeBridge_nativeSetRenderMode(JNIEnv*, jobject, jint mode) {
+    const int clamped = std::clamp(static_cast<int>(mode), 0, 2);
+    g_renderer.set_render_mode(static_cast<enforcer::RenderMode>(clamped));
+}
+
+JNIEXPORT void JNICALL
+Java_com_example_engine_NativeBridge_nativeFrameCamera(
+    JNIEnv*, jobject, jfloat cx, jfloat cy, jfloat cz, jfloat radius
+) {
+    g_renderer.frame_camera_to_bounds({cx, cy, cz}, radius);
 }
 
 JNIEXPORT void JNICALL
@@ -167,14 +290,19 @@ Java_com_example_engine_NativeBridge_nativeResetCamera(JNIEnv*, jobject) {
 JNIEXPORT jstring JNICALL
 Java_com_example_engine_NativeBridge_nativeGetTelemetryJson(JNIEnv* env, jobject) {
     const auto t = g_renderer.telemetry();
-    char buf[384];
+    char buf[512];
     std::snprintf(
         buf,
         sizeof(buf),
         "{\"posX\":%.2f,\"posY\":%.2f,\"posZ\":%.2f,\"yaw\":%.1f,\"pitch\":%.1f,\"fps\":%.1f,"
-        "\"glVersion\":\"%s\",\"glRenderer\":\"%s\",\"glVendor\":\"%s\"}",
+        "\"bspTriangles\":%zu,\"bspBatches\":%zu,\"uploadedTextures\":%zu,\"renderMode\":%d,"
+        "\"activeMap\":\"%s\",\"glVersion\":\"%s\",\"glRenderer\":\"%s\",\"glVendor\":\"%s\"}",
         t.pos_x, t.pos_y, t.pos_z, t.yaw_deg, t.pitch_deg, t.fps,
-        t.gl_version.c_str(), t.gl_renderer.c_str(), t.gl_vendor.c_str()
+        t.bsp_triangles, t.bsp_batches, t.uploaded_textures, t.render_mode,
+        json_escape(t.active_map).c_str(),
+        json_escape(t.gl_version).c_str(),
+        json_escape(t.gl_renderer).c_str(),
+        json_escape(t.gl_vendor).c_str()
     );
     return std_to_jstring(env, buf);
 }

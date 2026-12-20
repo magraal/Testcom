@@ -1,0 +1,319 @@
+#include "engine/ue1/ue1_texture.hpp"
+
+#include "engine/common/binary_reader.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <unordered_map>
+
+namespace enforcer {
+
+namespace {
+
+constexpr std::uint8_t kTexFormatP8 = 0;
+constexpr std::uint32_t kPfMasked = 0x00000002U;
+
+std::string to_lower_ascii(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (unsigned char c : sv) {
+        out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c));
+    }
+    return out;
+}
+
+bool read_array_index(BinaryReader& r, std::uint32_t& out) noexcept {
+    std::uint8_t b0 = 0;
+    if (!r.read_u8(b0)) return false;
+    if ((b0 & 0x80U) == 0) {
+        out = b0;
+        return true;
+    }
+    std::uint8_t b1 = 0;
+    if (!r.read_u8(b1)) return false;
+    if ((b0 & 0x40U) == 0) {
+        out = (static_cast<std::uint32_t>(b0 & 0x3FU) << 8U) | b1;
+        return true;
+    }
+    std::uint8_t b2 = 0, b3 = 0;
+    if (!r.read_u8(b2) || !r.read_u8(b3)) return false;
+    out = (static_cast<std::uint32_t>(b0 & 0x3FU) << 24U) |
+          (static_cast<std::uint32_t>(b1) << 16U) |
+          (static_cast<std::uint32_t>(b2) << 8U) |
+          b3;
+    return true;
+}
+
+struct TextureTagMeta {
+    std::int32_t palette_ref = 0;
+    std::uint8_t format = 0;
+    std::int32_t u_size = 0;
+    std::int32_t v_size = 0;
+    std::uint32_t poly_flags = 0;
+};
+
+bool skip_tagged_props_and_extract_texture_meta(
+    BinaryReader& reader,
+    const Ue1Package& pkg,
+    TextureTagMeta* meta_out
+) {
+    for (int iter = 0; iter < 256; ++iter) {
+        std::int32_t name_idx = 0;
+        if (!reader.read_compact_index(name_idx)) return false;
+        const std::string prop_name = pkg.resolve_name(name_idx);
+        if (prop_name == "None") return true;
+
+        std::uint8_t info = 0;
+        if (!reader.read_u8(info)) return false;
+        const std::uint8_t type = info & 0x0FU;
+        const std::uint8_t size_type = (info >> 4U) & 0x07U;
+        const bool array_flag = (info & 0x80U) != 0;
+
+        if (type == 10) {
+            std::int32_t struct_idx = 0;
+            if (!reader.read_compact_index(struct_idx)) return false;
+        }
+
+        std::uint32_t size = 0;
+        switch (size_type) {
+            case 0: size = 1; break;
+            case 1: size = 2; break;
+            case 2: size = 4; break;
+            case 3: size = 12; break;
+            case 4: size = 16; break;
+            case 5: {
+                std::uint8_t s = 0;
+                if (!reader.read_u8(s)) return false;
+                size = s;
+                break;
+            }
+            case 6: {
+                std::uint16_t s = 0;
+                if (!reader.read_u16(s)) return false;
+                size = s;
+                break;
+            }
+            case 7:
+                if (!reader.read_u32(size)) return false;
+                break;
+            default: break;
+        }
+
+        if (array_flag && type != 3) {
+            std::uint32_t arr_idx = 0;
+            if (!read_array_index(reader, arr_idx)) return false;
+        }
+
+        if (type == 3) {
+            if (meta_out && to_lower_ascii(prop_name) == "bmasked" && array_flag) {
+                meta_out->poly_flags |= kPfMasked;
+            }
+            continue;
+        }
+        if (size > reader.remaining()) return false;
+
+        std::vector<std::uint8_t> payload(size);
+        if (size > 0 && !reader.read_bytes(payload)) return false;
+
+        if (meta_out) {
+            const std::string lower = to_lower_ascii(prop_name);
+            BinaryReader p_reader(payload);
+            if (lower == "palette" && type == 5) {
+                p_reader.read_compact_index(meta_out->palette_ref);
+            } else if (lower == "format" && type == 1) {
+                p_reader.read_u8(meta_out->format);
+            } else if (lower == "usize" && type == 2) {
+                p_reader.read_i32(meta_out->u_size);
+            } else if (lower == "vsize" && type == 2) {
+                p_reader.read_i32(meta_out->v_size);
+            } else if (lower == "polyflags" && type == 2) {
+                std::int32_t pf = 0;
+                if (p_reader.read_i32(pf)) meta_out->poly_flags = static_cast<std::uint32_t>(pf);
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool decode_ue1_palette(
+    std::span<const std::uint8_t> raw_bytes,
+    const Ue1Package& pkg,
+    const Ue1ExportEntry& exp,
+    Ue1Palette& out_palette
+) {
+    if (exp.serial_size <= 0 || exp.serial_offset < 0) return false;
+    const std::size_t start = static_cast<std::size_t>(exp.serial_offset);
+    const std::size_t size = static_cast<std::size_t>(exp.serial_size);
+    if (start >= raw_bytes.size() || start + size > raw_bytes.size()) return false;
+
+    BinaryReader reader(raw_bytes.subspan(start, size));
+    if (!skip_tagged_props_and_extract_texture_meta(reader, pkg, nullptr)) {
+        return false;
+    }
+
+    std::int32_t color_count = 0;
+    if (!reader.read_compact_index(color_count) || color_count <= 0 || color_count > 1024) {
+        return false;
+    }
+
+    out_palette.name = exp.object_name;
+    out_palette.colors.resize(static_cast<std::size_t>(color_count));
+    for (auto& c : out_palette.colors) {
+        if (!reader.read_u8(c.r) || !reader.read_u8(c.g) ||
+            !reader.read_u8(c.b) || !reader.read_u8(c.a)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool decode_ue1_p8_texture(
+    std::span<const std::uint8_t> raw_bytes,
+    const Ue1Package& pkg,
+    const Ue1ExportEntry& exp,
+    const std::unordered_map<std::int32_t, Ue1Palette>& local_palettes,
+    Ue1DecodedTexture& out_texture,
+    std::string& out_error
+) {
+    if (exp.serial_size <= 0 || exp.serial_offset < 0) {
+        out_error = "Empty UTexture export.";
+        return false;
+    }
+    const std::size_t start = static_cast<std::size_t>(exp.serial_offset);
+    const std::size_t size = static_cast<std::size_t>(exp.serial_size);
+    if (start >= raw_bytes.size() || start + size > raw_bytes.size()) {
+        out_error = "UTexture slice out of bounds.";
+        return false;
+    }
+
+    BinaryReader reader(raw_bytes.subspan(start, size));
+    TextureTagMeta meta{};
+    if (!skip_tagged_props_and_extract_texture_meta(reader, pkg, &meta)) {
+        out_error = "Failed parsing UTexture properties.";
+        return false;
+    }
+
+    if (meta.format != kTexFormatP8) {
+        out_error = "Texture format is not TEXF_P8.";
+        return false;
+    }
+
+    std::int32_t mip_count = 0;
+    if (!reader.read_compact_index(mip_count) || mip_count <= 0 || mip_count > 16) {
+        out_error = "Invalid UTexture mipmap count.";
+        return false;
+    }
+
+    // Decode largest valid mip level (mip 0)
+    std::vector<std::uint8_t> indices;
+    std::int32_t width = 0, height = 0;
+    for (int m = 0; m < mip_count; ++m) {
+        if (pkg.header().package_version >= 63) {
+            std::uint32_t lazy_offset = 0;
+            if (!reader.read_u32(lazy_offset)) {
+                out_error = "Truncated mip lazy offset.";
+                return false;
+            }
+        }
+        std::int32_t data_len = 0;
+        if (!reader.read_compact_index(data_len) || data_len < 0 ||
+            static_cast<std::size_t>(data_len) > reader.remaining()) {
+            out_error = "Invalid mipmap data length.";
+            return false;
+        }
+        std::vector<std::uint8_t> mip_bytes(static_cast<std::size_t>(data_len));
+        if (data_len > 0 && !reader.read_bytes(mip_bytes)) {
+            out_error = "Truncated mipmap pixels.";
+            return false;
+        }
+        std::int32_t u_sz = 0, v_sz = 0;
+        std::uint8_t u_bits = 0, v_bits = 0;
+        if (!reader.read_i32(u_sz) || !reader.read_i32(v_sz) ||
+            !reader.read_u8(u_bits) || !reader.read_u8(v_bits)) {
+            out_error = "Truncated mipmap dimensions.";
+            return false;
+        }
+        if (m == 0) {
+            indices = std::move(mip_bytes);
+            width = u_sz > 0 ? u_sz : meta.u_size;
+            height = v_sz > 0 ? v_sz : meta.v_size;
+        }
+    }
+
+    if (width <= 0 || height <= 0 || width > 2048 || height > 2048) {
+        out_error = "Unsupported texture dimensions.";
+        return false;
+    }
+    const std::size_t pixel_count = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+    if (indices.size() < pixel_count) {
+        out_error = "Mip0 pixel buffer smaller than width*height.";
+        return false;
+    }
+
+    const Ue1Palette* pal = nullptr;
+    if (meta.palette_ref > 0) {
+        if (const auto it = local_palettes.find(meta.palette_ref); it != local_palettes.end()) {
+            pal = &it->second;
+        }
+    }
+    if (!pal && !local_palettes.empty()) {
+        pal = &local_palettes.begin()->second;
+    }
+
+    const bool masked = (meta.poly_flags & kPfMasked) != 0;
+    out_texture.name = exp.object_name;
+    out_texture.width = width;
+    out_texture.height = height;
+    out_texture.format = meta.format;
+    out_texture.masked = masked;
+    out_texture.rgba_pixels.resize(pixel_count * 4);
+
+    for (std::size_t i = 0; i < pixel_count; ++i) {
+        const std::uint8_t idx = indices[i];
+        RgbaColor c{idx, idx, idx, 255};
+        if (pal && idx < pal->colors.size()) {
+            c = pal->colors[idx];
+            c.a = (masked && idx == 0) ? 0 : 255;
+        }
+        out_texture.rgba_pixels[i * 4 + 0] = c.r;
+        out_texture.rgba_pixels[i * 4 + 1] = c.g;
+        out_texture.rgba_pixels[i * 4 + 2] = c.b;
+        out_texture.rgba_pixels[i * 4 + 3] = c.a;
+    }
+
+    return true;
+}
+
+std::vector<Ue1DecodedTexture> decode_all_p8_textures(
+    std::span<const std::uint8_t> raw_bytes,
+    const Ue1Package& pkg,
+    std::string_view package_prefix
+) {
+    std::unordered_map<std::int32_t, Ue1Palette> palettes;
+    for (std::size_t i = 0; i < pkg.exports().size(); ++i) {
+        const auto& exp = pkg.exports()[i];
+        if (exp.class_label == "Palette") {
+            Ue1Palette pal;
+            if (decode_ue1_palette(raw_bytes, pkg, exp, pal)) {
+                palettes[static_cast<std::int32_t>(i + 1)] = std::move(pal);
+            }
+        }
+    }
+
+    std::vector<Ue1DecodedTexture> decoded;
+    for (const auto& exp : pkg.exports()) {
+        if (exp.class_label == "Texture") {
+            Ue1DecodedTexture tex;
+            std::string err;
+            if (decode_ue1_p8_texture(raw_bytes, pkg, exp, palettes, tex, err)) {
+                tex.key = to_lower_ascii(std::string(package_prefix) + "." + exp.object_name);
+                decoded.push_back(std::move(tex));
+            }
+        }
+    }
+    return decoded;
+}
+
+} // namespace enforcer

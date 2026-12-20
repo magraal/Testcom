@@ -16,11 +16,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Grid4x4
 import androidx.compose.material.icons.filled.GridOff
 import androidx.compose.material.icons.filled.GridOn
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Texture
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
@@ -37,14 +41,18 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
+import com.example.engine.BspScene
 import com.example.engine.EngineTelemetry
 import com.example.engine.Gles3ViewportRenderer
+import com.example.engine.RenderMode
+import com.example.engine.Ue1DecodedTexture
 import com.example.ui.components.StatusBadge
 import com.example.ui.components.VirtualJoystick
 import java.util.Locale
@@ -54,9 +62,14 @@ fun ViewportScreen(
     telemetry: EngineTelemetry,
     showGrid: Boolean,
     isPaused: Boolean,
+    bspScene: BspScene?,
+    bspTextures: List<Ue1DecodedTexture>,
+    renderMode: RenderMode,
     onTelemetryUpdate: (EngineTelemetry) -> Unit,
     onToggleGrid: () -> Unit,
     onTogglePaused: () -> Unit,
+    onCycleRenderMode: () -> Unit,
+    onClearBsp: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -68,13 +81,21 @@ fun ViewportScreen(
 
     LaunchedEffect(showGrid) { renderer.setShowGrid(showGrid) }
     LaunchedEffect(isPaused) { renderer.setPaused(isPaused) }
+    LaunchedEffect(renderMode) { renderer.setRenderMode(renderMode) }
+    LaunchedEffect(bspScene, bspTextures) {
+        if (bspScene != null) {
+            renderer.setBspScene(bspScene, bspTextures)
+        } else {
+            renderer.clearBspScene()
+        }
+    }
 
     val glSurfaceView = remember {
         GLSurfaceView(context).apply {
             setEGLContextClientVersion(3)
             preserveEGLContextOnPause = true
             setRenderer(renderer)
-            renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+            this.renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
         }
     }
 
@@ -130,17 +151,37 @@ fun ViewportScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.78f))
+                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.80f))
                     .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.8f), RoundedCornerShape(12.dp))
                     .padding(horizontal = 12.dp, vertical = 10.dp)
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = stringResource(R.string.viewport_hud_title),
+                        text = bspScene?.mapLabel?.ifBlank { null }
+                            ?: stringResource(R.string.viewport_hud_title),
                         style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Spacer(modifier = Modifier.height(2.dp))
+                    if (bspScene != null) {
+                        Text(
+                            text = "${bspScene.triangleCount} TRIS · ${telemetry.uploadedTextures} P8 TEX · ${renderMode.label.uppercase(Locale.US)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    } else {
+                        Text(
+                            text = stringResource(R.string.viewport_no_map_hint),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     Text(
                         text = String.format(
                             Locale.US,
@@ -185,13 +226,13 @@ fun ViewportScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Compact camera action bar
+            // Compact camera & render-mode action bar
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 val btnColors = IconButtonDefaults.filledTonalIconButtonColors(
-                    containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.78f),
+                    containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.80f),
                     contentColor = MaterialTheme.colorScheme.onSurface
                 )
                 FilledTonalIconButton(
@@ -224,6 +265,37 @@ fun ViewportScreen(
                         contentDescription = stringResource(R.string.viewport_reset_camera)
                     )
                 }
+                FilledTonalIconButton(
+                    onClick = onCycleRenderMode,
+                    colors = btnColors,
+                    modifier = Modifier.testTag("cycle_render_mode_button")
+                ) {
+                    Icon(
+                        imageVector = when (renderMode) {
+                            RenderMode.TEXTURED -> Icons.Filled.Texture
+                            RenderMode.SOLID_LIT -> Icons.Filled.Layers
+                            RenderMode.WIREFRAME -> Icons.Filled.Grid4x4
+                        },
+                        contentDescription = stringResource(R.string.viewport_cycle_mode)
+                    )
+                }
+                if (bspScene != null) {
+                    FilledTonalIconButton(
+                        onClick = onClearBsp,
+                        colors = btnColors,
+                        modifier = Modifier.testTag("clear_bsp_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = stringResource(R.string.viewport_clear_bsp)
+                        )
+                    }
+                }
+                StatusBadge(
+                    text = renderMode.label.uppercase(Locale.US),
+                    accentColor = MaterialTheme.colorScheme.primary,
+                    containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.80f)
+                )
             }
         }
 

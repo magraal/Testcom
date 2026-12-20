@@ -1,13 +1,25 @@
 #pragma once
 
+#include "engine/ue1/ue1_bsp.hpp"
+#include "engine/ue1/ue1_texture.hpp"
+
 #include <GLES3/gl3.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace enforcer {
+
+enum class RenderMode : int {
+    Textured = 0,
+    SolidLit = 1,
+    Wireframe = 2,
+};
 
 struct CameraTelemetry {
     float pos_x = 0.0f;
@@ -16,12 +28,17 @@ struct CameraTelemetry {
     float yaw_deg = 0.0f;
     float pitch_deg = -16.0f;
     float fps = 0.0f;
+    std::size_t bsp_triangles = 0;
+    std::size_t bsp_batches = 0;
+    std::size_t uploaded_textures = 0;
+    int render_mode = 0;
+    std::string active_map;
     std::string gl_version;
     std::string gl_renderer;
     std::string gl_vendor;
 };
 
-/// OpenGL ES 3.0 tactical reference renderer driven by twin-stick camera input.
+/// OpenGL ES 3.0 tactical reference & UE1 BSP textured material renderer.
 class Gles3Renderer final {
 public:
     Gles3Renderer() = default;
@@ -38,11 +55,38 @@ public:
     void set_look_input(float yaw_delta, float pitch_delta) noexcept;
     void set_show_grid(bool show) noexcept { show_grid_ = show; }
     void set_paused(bool paused) noexcept { paused_ = paused; }
+    void set_render_mode(RenderMode mode) noexcept;
     void reset_camera() noexcept;
+    void frame_camera_to_bounds(const Vec3f& center, float radius) noexcept;
+
+    /// Queues a parsed UE1 UModel BSP scene and optional decoded P8 textures for upload on the GL thread.
+    void set_bsp_scene(BspScene scene, std::vector<Ue1DecodedTexture> textures);
+    void clear_bsp_scene();
 
     [[nodiscard]] CameraTelemetry telemetry() const;
 
 private:
+    struct GpuTexture {
+        GLuint id = 0;
+        std::int32_t width = 256;
+        std::int32_t height = 256;
+        bool masked = false;
+    };
+
+    struct GpuBspBatch {
+        GLuint vao = 0;
+        GLuint vbo = 0;
+        GLuint wire_vao = 0;
+        GLuint wire_vbo = 0;
+        GLsizei vertex_count = 0;
+        GLsizei wire_vertex_count = 0;
+        std::string texture_key;
+        std::array<float, 3> fallback_color{0.58f, 0.68f, 0.78f};
+        bool masked = false;
+        bool translucent = false;
+        bool two_sided = false;
+    };
+
     static GLuint compile_shader(GLenum type, const char* source);
     static GLuint link_program(const char* vs_src, const char* fs_src);
     static std::array<float, 16> perspective(float fovy_rad, float aspect, float z_near, float z_far) noexcept;
@@ -50,12 +94,28 @@ private:
     static std::array<float, 16> rotation_y(float rad) noexcept;
     static std::array<float, 16> translation(float x, float y, float z) noexcept;
     static std::array<float, 16> rotation_x(float rad) noexcept;
+    static std::array<float, 3> deterministic_color(const std::string& key) noexcept;
 
     void build_scene_buffers();
+    void release_bsp_resources() noexcept;
     void release_gl_resources() noexcept;
+    void process_pending_scene_locked();
+    void apply_frame_camera_locked(const Vec3f& center, float radius) noexcept;
 
-    GLuint program_ = 0;
-    GLint mvp_loc_ = -1;
+    GLuint line_program_ = 0;
+    GLint line_mvp_loc_ = -1;
+
+    GLuint bsp_program_ = 0;
+    GLint bsp_mvp_loc_ = -1;
+    GLint bsp_uv_scale_loc_ = -1;
+    GLint bsp_use_tex_loc_ = -1;
+    GLint bsp_tex_loc_ = -1;
+    GLint bsp_base_color_loc_ = -1;
+    GLint bsp_light_dir_loc_ = -1;
+    GLint bsp_masked_loc_ = -1;
+    GLint bsp_alpha_loc_ = -1;
+    GLint bsp_fog_end_loc_ = -1;
+
     GLuint vao_grid_ = 0;
     GLuint vbo_grid_ = 0;
     GLsizei grid_vertex_count_ = 0;
@@ -63,6 +123,12 @@ private:
     GLuint vao_rig_ = 0;
     GLuint vbo_rig_ = 0;
     GLsizei rig_vertex_count_ = 0;
+
+    std::vector<GpuBspBatch> gpu_batches_;
+    std::unordered_map<std::string, GpuTexture> gpu_textures_;
+    bool has_loaded_bsp_ = false;
+    Vec3f active_bounds_center_{};
+    float active_bounds_radius_ = 10.0f;
 
     int width_ = 1;
     int height_ = 1;
@@ -79,6 +145,13 @@ private:
     float move_y_ = 0.0f;
     float look_x_ = 0.0f;
     float look_y_ = 0.0f;
+    RenderMode render_mode_ = RenderMode::Textured;
+
+    bool pending_clear_bsp_ = false;
+    bool has_pending_bsp_ = false;
+    BspScene pending_scene_{};
+    std::vector<Ue1DecodedTexture> pending_textures_;
+
     CameraTelemetry telemetry_{};
 };
 
