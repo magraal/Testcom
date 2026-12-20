@@ -14,7 +14,9 @@ data class VfsEntry(
     val documentUri: String? = null
 ) {
     val isUe1Package: Boolean
-        get() = extension in setOf(".u", ".unr", ".utx", ".uax", ".umx")
+        get() = extension in setOf(".u", ".unr", ".xcm", ".utx", ".uax", ".umx")
+    val isMapFile: Boolean
+        get() = extension in setOf(".xcm", ".unr")
     val isFromSaf: Boolean
         get() = !documentUri.isNullOrBlank()
 }
@@ -147,6 +149,13 @@ data class BspMaterialBatch(
     }
 }
 
+enum class XcmFormat(val label: String) {
+    UE1_PACKAGE_BSP("UE1 v69 UModel"),
+    UE1_POLYS_BRUSH("UE1 Polys Brush"),
+    XCM_STANDALONE_BSP("XCM1 Standalone"),
+    UNKNOWN("Unknown")
+}
+
 data class BspScene(
     val mapLabel: String,
     val vectorCount: Int,
@@ -159,7 +168,10 @@ data class BspScene(
     val boundsCenter: Vec3f,
     val boundsRadius: Float,
     val batches: List<BspMaterialBatch>,
-    val referencedPackages: List<String> = emptyList()
+    val referencedPackages: List<String> = emptyList(),
+    val polygonCount: Int = nodeCount,
+    val vertexCount: Int = batches.sumOf { it.vertexCount },
+    val formatLabel: String = XcmFormat.UE1_PACKAGE_BSP.label
 )
 
 data class Ue1Palette(

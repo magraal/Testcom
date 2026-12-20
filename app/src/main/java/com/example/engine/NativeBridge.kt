@@ -24,6 +24,9 @@ object NativeBridge {
     external fun nativeParseVfsPackage(virtualPath: String): String
     external fun nativeLoadBspFromVfs(virtualPath: String): String
     external fun nativeLoadBspFromBytes(bytes: ByteArray, fileLabel: String): String
+    external fun nativeLoadXcmFromVfs(mapQuery: String): String
+    external fun nativeLoadXcmFromBytes(bytes: ByteArray, fileLabel: String): String
+    external fun nativeListMapsJson(): String
     external fun nativeClearBsp()
     external fun nativeSetRenderMode(mode: Int)
     external fun nativeFrameCamera(cx: Float, cy: Float, cz: Float, radius: Float)

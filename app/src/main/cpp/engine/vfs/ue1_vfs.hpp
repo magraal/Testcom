@@ -36,6 +36,12 @@ public:
     /// Resolves a UE1 package short name across standard UE1 search paths (System, Maps, Textures, Sounds, Music).
     [[nodiscard]] std::optional<VfsEntry> resolve_package(std::string_view package_name) const;
 
+    /// Resolves a map file (.xcm or .unr) case-insensitively across Maps/ and root directories.
+    [[nodiscard]] std::optional<VfsEntry> resolve_map(std::string_view map_name) const;
+
+    /// Lists all indexed .xcm and .unr map files (with .xcm prioritized first).
+    [[nodiscard]] std::vector<VfsEntry> list_maps() const;
+
     /// Reads the entire contents of a resolved file into memory.
     [[nodiscard]] bool read_all_bytes(std::string_view requested_path,
                                       std::vector<std::uint8_t>& out_bytes,

@@ -59,7 +59,10 @@ struct BspScene {
     std::size_t point_count = 0;
     std::size_t node_count = 0;
     std::size_t surf_count = 0;
+    std::size_t polygon_count = 0;
+    std::size_t vertex_count = 0;
     std::size_t triangle_count = 0;
+    std::string format_label = "UE1 v69 UModel";
     Vec3f bounds_min{};
     Vec3f bounds_max{};
     Vec3f bounds_center{};

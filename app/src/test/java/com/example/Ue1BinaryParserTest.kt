@@ -324,6 +324,237 @@ class Ue1BinaryParserTest {
         assertEquals(0f, batch.interleavedVertices[5], 1e-4f)
     }
 
+    @Test
+    fun resolvesXcmMapsCaseInsensitivelyInVfs() {
+        val root = tempFolder.newFolder("xcm_vfs_data")
+        val mapsDir = tempFolder.newFolder("xcm_vfs_data", "Maps")
+        val systemDir = tempFolder.newFolder("xcm_vfs_data", "System")
+        java.io.File(mapsDir, "Level01.xcm").writeBytes(ByteArray(8))
+        java.io.File(mapsDir, "Fallback.unr").writeBytes(ByteArray(8))
+        java.io.File(systemDir, "Core.u").writeBytes(ByteArray(4))
+
+        val vfs = Ue1Vfs()
+        val mounted = vfs.mount(root)
+        assertEquals(3, mounted.size)
+
+        val winHit = vfs.resolveMap("MAPS\\LEVEL01.XCM")
+        assertNotNull(winHit)
+        assertEquals("maps/level01.xcm", winHit?.virtualPath)
+        assertTrue(winHit!!.isUe1Package)
+        assertTrue(winHit.isMapFile)
+
+        val stemXcm = vfs.resolveMap("level01")
+        assertEquals("maps/level01.xcm", stemXcm?.virtualPath)
+
+        val stemUnr = vfs.resolveMap("FALLBACK")
+        assertEquals("maps/fallback.unr", stemUnr?.virtualPath)
+
+        val maps = vfs.listMaps()
+        assertEquals(listOf("maps/level01.xcm", "maps/fallback.unr"), maps.map { it.virtualPath })
+    }
+
+    @Test
+    fun parsesStandaloneXcm1BspWithUvsAndNormals() {
+        val out = ByteArrayBuilder()
+        val matName = "Textures\\Urban.utx:Brick01".toByteArray(Charsets.UTF_8)
+
+        // 48-byte XCM1 header
+        out.writeU32(com.example.engine.XcmBspParser.XCM1_MAGIC)
+        out.writeU32(1u) // version
+        out.writeU32(com.example.engine.XcmBspParser.XCM_FLAG_UE_Z_UP)
+        out.writeU32(1u) // materialCount
+        out.writeU32(4u) // vertexCount
+        out.writeU32(2u) // polygonCount
+        repeat(6) { out.writeF32(0f) } // bounds min/max
+
+        // Material 0
+        out.writeI16(matName.size)
+        out.writeBytes(matName)
+        out.writeU32(0u) // polyFlags
+        out.writeF32(1f); out.writeF32(1f); out.writeF32(1f)
+
+        // 4 vertices (UE1 Z-up floor quad at Z=64, zero normals -> auto-computed face normal)
+        val quadVerts = arrayOf(
+            floatArrayOf(0f, 0f, 64f, 0f, 0f),
+            floatArrayOf(128f, 0f, 64f, 1f, 0f),
+            floatArrayOf(128f, 128f, 64f, 1f, 1f),
+            floatArrayOf(0f, 128f, 64f, 0f, 1f)
+        )
+        for (v in quadVerts) {
+            out.writeF32(v[0]); out.writeF32(v[1]); out.writeF32(v[2]) // pos
+            out.writeF32(0f); out.writeF32(0f); out.writeF32(0f)       // zero normal
+            out.writeF32(v[3]); out.writeF32(v[4])                     // uv
+        }
+
+        // Poly 0: visible quad
+        out.writeU32(0u) // matIdx
+        out.writeU32(0u) // polyFlags
+        out.writeI16(4)  // polyVertCount
+        out.writeI32(0); out.writeI32(1); out.writeI32(2); out.writeI32(3)
+
+        // Poly 1: invisible quad (PF_Invisible = 0x01) -> must be skipped
+        out.writeU32(0u)
+        out.writeU32(1u)
+        out.writeI16(4)
+        out.writeI32(0); out.writeI32(1); out.writeI32(2); out.writeI32(3)
+
+        val res = com.example.engine.XcmBspParser.parseBytes(out.toByteArray(), "Maps/Mission01.xcm")
+        assertTrue("Expected XCM1 parse ok: ${res.error}", res.ok)
+        assertEquals(com.example.engine.XcmFormat.XCM_STANDALONE_BSP, res.format)
+        assertEquals(listOf("urban"), res.referencedPackages)
+
+        val scene = res.scene!!
+        assertEquals(1, scene.polygonCount)
+        assertEquals(2, scene.triangleCount)
+        assertEquals(6, scene.vertexCount)
+        assertEquals(1, scene.batches.size)
+
+        val batch = scene.batches[0]
+        assertEquals("urban.brick01", batch.textureKey)
+        // Vertex 0: UE (0,0,64) * 1/64 -> GL (0,1,0)
+        assertEquals(0f, batch.interleavedVertices[0], 1e-4f)
+        assertEquals(1f, batch.interleavedVertices[1], 1e-4f)
+        assertEquals(0f, batch.interleavedVertices[2], 1e-4f)
+        // Auto-computed face normal must be unit length
+        val nx = batch.interleavedVertices[3]
+        val ny = batch.interleavedVertices[4]
+        val nz = batch.interleavedVertices[5]
+        val nLen = kotlin.math.sqrt(nx * nx + ny * ny + nz * nz)
+        assertEquals(1f, nLen, 1e-3f)
+        // Vertex 2 (index 2 of first triangle): UV (1, 1)
+        assertEquals(1f, batch.interleavedVertices[2 * 8 + 6], 1e-4f)
+        assertEquals(1f, batch.interleavedVertices[2 * 8 + 7], 1e-4f)
+    }
+
+    @Test
+    fun fallsBackToUe1PolysExportForXcmMap() {
+        val names = listOf("None", "Core", "Class", "Package", "Engine", "Texture", "Polys", "Urban", "Wall01", "MyPolys")
+        val nameTable = ByteArrayBuilder().apply {
+            for (n in names) {
+                writeFStringV69(n)
+                writeU32(0x00070010u)
+            }
+        }.toByteArray()
+
+        val importTable = ByteArrayBuilder().apply {
+            // Import 0 (ref -1): Package "Urban"
+            writeCompactIndex(1) // Core
+            writeCompactIndex(3) // Package
+            writeI32(0)
+            writeCompactIndex(7) // Urban
+            // Import 1 (ref -2): Texture "Wall01" inside Urban
+            writeCompactIndex(4) // Engine
+            writeCompactIndex(5) // Texture
+            writeI32(-1)
+            writeCompactIndex(8) // Wall01
+            // Import 2 (ref -3): Class "Polys"
+            writeCompactIndex(1) // Core
+            writeCompactIndex(2) // Class
+            writeI32(0)
+            writeCompactIndex(6) // Polys
+        }.toByteArray()
+
+        // UPolys serial payload: 1 visible quad + 1 invisible quad
+        val polyPayload = ByteArrayBuilder().apply {
+            writeCompactIndex(0) // "None" tagged properties terminator
+            writeI32(2) // numPolys
+            writeI32(2) // maxPolys
+
+            // Poly 0: visible quad
+            writeCompactIndex(4) // numVertices
+            writeF32(0f); writeF32(0f); writeF32(64f) // Base
+            writeF32(0f); writeF32(0f); writeF32(1f)  // Normal
+            writeF32(1f); writeF32(0f); writeF32(0f)  // TextureU
+            writeF32(0f); writeF32(1f); writeF32(0f)  // TextureV
+            writeF32(0f); writeF32(0f); writeF32(64f)
+            writeF32(128f); writeF32(0f); writeF32(64f)
+            writeF32(128f); writeF32(128f); writeF32(64f)
+            writeF32(0f); writeF32(128f); writeF32(64f)
+            writeU32(0u) // PolyFlags = visible
+            writeCompactIndex(0)  // Actor
+            writeCompactIndex(-2) // Texture ref -> Urban.Wall01
+            writeCompactIndex(0)  // ItemName
+            writeCompactIndex(0)  // iLink
+            writeCompactIndex(0)  // iBrushPoly
+            writeI16(0); writeI16(0) // PanU, PanV
+
+            // Poly 1: invisible quad (PF_Invisible = 1)
+            writeCompactIndex(4)
+            repeat(8) {
+                writeF32(0f); writeF32(0f); writeF32(0f)
+            }
+            writeU32(1u) // PF_Invisible
+            writeCompactIndex(0); writeCompactIndex(-2); writeCompactIndex(0)
+            writeCompactIndex(0); writeCompactIndex(0)
+            writeI16(0); writeI16(0)
+        }.toByteArray()
+
+        val nameOffset = 64
+        val importOffset = nameOffset + nameTable.size
+        val exportOffset = importOffset + importTable.size
+
+        // Build export entry with placeholder size/offset first, wait: compute exact serialOffset using two-pass
+        fun buildExport(serialOffset: Int): ByteArray = ByteArrayBuilder().apply {
+            writeCompactIndex(-3) // classRef -> Import "Polys"
+            writeCompactIndex(0)  // superRef
+            writeI32(0)           // packageRef
+            writeCompactIndex(9)  // objectName -> "MyPolys"
+            writeU32(0u)          // objectFlags
+            writeCompactIndex(polyPayload.size)
+            writeCompactIndex(serialOffset)
+        }.toByteArray()
+
+        val exportSize = buildExport(exportOffset + 32).size
+        val serialOffset = exportOffset + exportSize
+        val exportTable = buildExport(serialOffset)
+        assertEquals(exportSize, exportTable.size)
+
+        val pkgBytes = ByteArrayBuilder().apply {
+            writeU32(UE1_PACKAGE_MAGIC)
+            writeI16(69) // packageVersion
+            writeI16(0)  // licenseeVersion
+            writeU32(0u) // packageFlags
+            writeI32(names.size)
+            writeI32(nameOffset)
+            writeI32(1)  // exportCount
+            writeI32(exportOffset)
+            writeI32(3)  // importCount
+            writeI32(importOffset)
+            repeat(16) { writeU8(0x10 + it) } // GUID
+            writeI32(1) // generationCount
+            writeI32(1) // gen0 exportCount
+            writeI32(names.size) // gen0 nameCount
+            writeBytes(nameTable)
+            writeBytes(importTable)
+            writeBytes(exportTable)
+            writeBytes(polyPayload)
+        }.toByteArray()
+
+        val res = com.example.engine.XcmBspParser.parseBytes(pkgBytes, "Maps/BrushRoom.xcm")
+        assertTrue("Expected UPolys fallback ok: ${res.error}", res.ok)
+        assertEquals(com.example.engine.XcmFormat.UE1_POLYS_BRUSH, res.format)
+        assertEquals(listOf("urban"), res.referencedPackages)
+
+        val scene = res.scene!!
+        assertEquals(1, scene.polygonCount)
+        assertEquals(2, scene.triangleCount)
+        assertEquals(6, scene.vertexCount)
+        assertEquals("urban.wall01", scene.batches[0].textureKey)
+        // Vertex 2 (UE 128,128,64) -> UV (0.5, 0.5)
+        assertEquals(0.5f, scene.batches[0].interleavedVertices[2 * 8 + 6], 1e-4f)
+        assertEquals(0.5f, scene.batches[0].interleavedVertices[2 * 8 + 7], 1e-4f)
+    }
+
+    @Test
+    fun reportsDiagnosticHeaderForUnknownXcmMagic() {
+        val raw = "BAD!1234".toByteArray(Charsets.US_ASCII)
+        val res = com.example.engine.XcmBspParser.parseBytes(raw, "Maps/Unknown.xcm")
+        assertFalse(res.ok)
+        assertEquals(com.example.engine.XcmFormat.UNKNOWN, res.format)
+        assertTrue(res.diagnosticHex.startsWith("42 41 44 21"))
+        assertTrue(res.error.contains("42 41 44 21"))
+    }
+
     private class ByteArrayBuilder {
         private val stream = java.io.ByteArrayOutputStream()
         val size: Int get() = stream.size()
@@ -342,6 +573,12 @@ class Ue1BinaryParserTest {
         fun writeU32(v: UInt) = writeI32(v.toInt())
         fun writeF32(v: Float) = writeI32(java.lang.Float.floatToRawIntBits(v))
         fun writeBytes(b: ByteArray) = stream.write(b)
+        fun writeFStringV69(s: String) {
+            val ascii = s.toByteArray(Charsets.US_ASCII)
+            writeU8(ascii.size + 1)
+            writeBytes(ascii)
+            writeU8(0)
+        }
         fun writeCompactIndex(value: Int) {
             val neg = value < 0
             var abs = if (neg) -value else value

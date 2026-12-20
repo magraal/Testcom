@@ -18,7 +18,8 @@
     <string name="viewport_hud_title">UE1 GLES 3.0 RUNTIME</string>
     <string name="viewport_cycle_mode">Cycle render mode</string>
     <string name="viewport_clear_bsp">Clear loaded BSP map</string>
-    <string name="viewport_no_map_hint">No .unr BSP loaded — open one in Package tab</string>
+    <string name="viewport_no_map_hint">No .xcm/.unr map loaded — open one in VFS or Package tab</string>
+    <string name="viewport_pick_map">Select map to load in viewport</string>
 
     <!-- VFS -->
     <string name="vfs_title">Case-Insensitive VFS</string>
@@ -28,7 +29,7 @@
     <string name="vfs_forget_folder">Forget</string>
     <string name="vfs_rescan_folder">Rescan</string>
     <string name="vfs_clear_cache">Clear</string>
-    <string name="vfs_search_hint">Test lookup (e.g. SYSTEM\\CORE.U)</string>
+    <string name="vfs_search_hint">Test lookup (e.g. MAPS\\LEVEL01.XCM)</string>
     <string name="vfs_empty_title">No UE1 game folder linked</string>
     <string name="vfs_empty_body">Tap Select Game Folder (SAF) to pick your legally owned X-COM: Enforcer directory using Android ACTION_OPEN_DOCUMENT_TREE with persistable read permission. Files are indexed directly without copying.</string>
     <string name="vfs_import_progress">Indexing %1$s (%2$d files)</string>
@@ -40,14 +41,15 @@
     <string name="vfs_confirm_delete">Forget Folder</string>
     <string name="vfs_persisted_badge">PERSISTED URI</string>
     <string name="vfs_session_badge">SESSION URI</string>
+    <string name="vfs_load_map_desc">Load map into GLES3 viewport</string>
 
     <!-- Package Inspector -->
     <string name="pkg_title">UE1 Package Inspector</string>
-    <string name="pkg_subtitle">Magic 0x9E2A83C1 · Target v69 / Licensee 0</string>
+    <string name="pkg_subtitle">Magic 0x9E2A83C1 / XCM1 · Target v69 / Licensee 0</string>
     <string name="pkg_pick_file">Open Single Package</string>
     <string name="pkg_verify_folder">Verify Folder Packages</string>
     <string name="pkg_empty_title">No package loaded</string>
-    <string name="pkg_empty_body">Select a folder in the VFS tab to verify UE1 packages directly from disk, or open any single .u, .unr, .utx, .uax, or .umx file.</string>
+    <string name="pkg_empty_body">Select a folder in the VFS tab to verify UE1 packages directly from disk, or open any single .u, .xcm, .unr, .utx, .uax, or .umx file.</string>
     <string name="pkg_tab_summary">Header</string>
     <string name="pkg_tab_names">Names</string>
     <string name="pkg_tab_exports">Exports</string>
@@ -61,7 +63,7 @@
     <string name="pkg_version_diff">CUSTOM VERSION</string>
     <string name="pkg_folder_packages_title">PACKAGES IN SELECTED SAF FOLDER</string>
     <string name="pkg_load_bsp">Load BSP in Viewport</string>
-    <string name="pkg_loading_bsp">Extracting BSP &amp; P8 Textures…</string>
+    <string name="pkg_loading_bsp">Extracting .XCM BSP &amp; Textures…</string>
     <string name="pkg_textures_empty">No TEXF_P8 textures found in this package.</string>
 
     <!-- Build Cockpit -->

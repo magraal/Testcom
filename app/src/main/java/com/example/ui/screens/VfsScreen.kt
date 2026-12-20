@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.ViewInAr
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -37,6 +38,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -80,6 +82,7 @@ fun VfsScreen(
     onSelectFolder: (String) -> Unit,
     onLookupQueryChange: (String) -> Unit,
     onInspectEntry: (VfsEntry) -> Unit,
+    onLoadMap: (VfsEntry) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showForgetDialog by remember { mutableStateOf(false) }
@@ -364,7 +367,8 @@ fun VfsScreen(
                         entry = entry,
                         onClick = {
                             if (entry.isUe1Package) onInspectEntry(entry)
-                        }
+                        },
+                        onLoadMap = { onLoadMap(entry) }
                     )
                 }
             }
@@ -401,11 +405,16 @@ fun VfsScreen(
 @Composable
 private fun VfsEntryRow(
     entry: VfsEntry,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onLoadMap: () -> Unit
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        border = BorderStroke(
+            1.dp,
+            if (entry.isMapFile) MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f)
+            else MaterialTheme.colorScheme.outlineVariant
+        ),
         modifier = Modifier
             .fillMaxWidth()
             .clickable(enabled = entry.isUe1Package, onClick = onClick)
@@ -414,13 +423,16 @@ private fun VfsEntryRow(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.InsertDriveFile,
                 contentDescription = null,
-                tint = if (entry.isUe1Package) MaterialTheme.colorScheme.primary
-                else MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = when {
+                    entry.isMapFile -> MaterialTheme.colorScheme.secondary
+                    entry.isUe1Package -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
                 modifier = Modifier.size(20.dp)
             )
             Spacer(modifier = Modifier.width(12.dp))
@@ -443,13 +455,32 @@ private fun VfsEntryRow(
                 )
             }
             Spacer(modifier = Modifier.width(8.dp))
+            if (entry.isMapFile) {
+                IconButton(
+                    onClick = onLoadMap,
+                    modifier = Modifier.testTag("vfs_load_map_${entry.fileName.lowercase(Locale.US)}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.ViewInAr,
+                        contentDescription = stringResource(R.string.vfs_load_map_desc),
+                        tint = MaterialTheme.colorScheme.secondary
+                    )
+                }
+            }
             if (entry.extension.isNotEmpty()) {
                 StatusBadge(
-                    text = entry.extension.uppercase(Locale.US),
-                    accentColor = if (entry.isUe1Package) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                    containerColor = if (entry.isUe1Package) MaterialTheme.colorScheme.primaryContainer
-                    else MaterialTheme.colorScheme.surfaceVariant
+                    text = if (entry.isMapFile) "${entry.extension.uppercase(Locale.US)} MAP"
+                    else entry.extension.uppercase(Locale.US),
+                    accentColor = when {
+                        entry.isMapFile -> MaterialTheme.colorScheme.secondary
+                        entry.isUe1Package -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    containerColor = when {
+                        entry.isMapFile -> MaterialTheme.colorScheme.secondaryContainer
+                        entry.isUe1Package -> MaterialTheme.colorScheme.primaryContainer
+                        else -> MaterialTheme.colorScheme.surfaceVariant
+                    }
                 )
             }
         }

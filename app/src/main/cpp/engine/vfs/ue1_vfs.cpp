@@ -13,8 +13,8 @@ namespace enforcer {
 namespace fs = std::filesystem;
 
 namespace {
-constexpr std::array<std::string_view, 5> kUe1Extensions = {
-    ".u", ".unr", ".utx", ".uax", ".umx"
+constexpr std::array<std::string_view, 6> kUe1Extensions = {
+    ".u", ".unr", ".xcm", ".utx", ".uax", ".umx"
 };
 constexpr std::array<std::string_view, 5> kUe1Folders = {
     "system", "maps", "textures", "sounds", "music"
@@ -192,6 +192,51 @@ std::optional<VfsEntry> Ue1Vfs::resolve_package(std::string_view package_name) c
         }
     }
     return std::nullopt;
+}
+
+std::optional<VfsEntry> Ue1Vfs::resolve_map(std::string_view map_name) const {
+    if (auto exact = resolve(map_name)) {
+        return exact;
+    }
+    const std::string normalized = normalize_path(map_name);
+    const std::size_t slash_pos = normalized.rfind('/');
+    const std::string base = slash_pos == std::string::npos ? normalized : normalized.substr(slash_pos + 1);
+    const std::size_t dot_pos = base.rfind('.');
+    const std::string stem = dot_pos == std::string::npos ? base : base.substr(0, dot_pos);
+    if (stem.empty()) {
+        return std::nullopt;
+    }
+
+    const std::array<std::string, 4> candidates = {
+        "maps/" + stem + ".xcm",
+        stem + ".xcm",
+        "maps/" + stem + ".unr",
+        stem + ".unr"
+    };
+    for (const auto& candidate : candidates) {
+        if (auto found = resolve(candidate)) {
+            return found;
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<VfsEntry> Ue1Vfs::list_maps() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<VfsEntry> out;
+    out.reserve(by_virtual_path_.size());
+    for (const auto& [_, entry] : by_virtual_path_) {
+        if (entry.extension == ".xcm" || entry.extension == ".unr") {
+            out.push_back(entry);
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const VfsEntry& a, const VfsEntry& b) {
+        const int a_prio = a.extension == ".xcm" ? 0 : 1;
+        const int b_prio = b.extension == ".xcm" ? 0 : 1;
+        if (a_prio != b_prio) return a_prio < b_prio;
+        return a.virtual_path < b.virtual_path;
+    });
+    return out;
 }
 
 bool Ue1Vfs::read_all_bytes(std::string_view requested_path,

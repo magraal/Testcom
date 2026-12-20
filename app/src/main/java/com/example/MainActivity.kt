@@ -207,19 +207,26 @@ private fun ActiveTabContent(
     onPickPackage: () -> Unit
 ) {
     when (state.activeTab) {
-        AppTab.VIEWPORT -> ViewportScreen(
-            telemetry = state.telemetry,
-            showGrid = state.showGrid,
-            isPaused = state.isPaused,
-            bspScene = state.activeBspScene,
-            bspTextures = state.activeBspTextures,
-            renderMode = state.renderMode,
-            onTelemetryUpdate = viewModel::updateTelemetry,
-            onToggleGrid = viewModel::toggleGrid,
-            onTogglePaused = viewModel::togglePaused,
-            onCycleRenderMode = viewModel::cycleRenderMode,
-            onClearBsp = viewModel::clearActiveBsp
-        )
+        AppTab.VIEWPORT -> {
+            val maps = state.vfsEntries
+                .filter { it.isMapFile }
+                .sortedWith(compareBy({ if (it.extension == ".xcm") 0 else 1 }, { it.virtualPath }))
+            ViewportScreen(
+                telemetry = state.telemetry,
+                showGrid = state.showGrid,
+                isPaused = state.isPaused,
+                bspScene = state.activeBspScene,
+                bspTextures = state.activeBspTextures,
+                renderMode = state.renderMode,
+                availableMaps = maps,
+                onTelemetryUpdate = viewModel::updateTelemetry,
+                onToggleGrid = viewModel::toggleGrid,
+                onTogglePaused = viewModel::togglePaused,
+                onCycleRenderMode = viewModel::cycleRenderMode,
+                onSelectMap = viewModel::loadMapFromVfs,
+                onClearBsp = viewModel::clearActiveBsp
+            )
+        }
         AppTab.VFS -> VfsScreen(
             state = state,
             onSelectFolderUri = onSelectSafFolder,
@@ -227,7 +234,8 @@ private fun ActiveTabContent(
             onForgetFolder = viewModel::forgetSavedFolder,
             onSelectFolder = viewModel::setFolderFilter,
             onLookupQueryChange = viewModel::updateVfsLookupQuery,
-            onInspectEntry = viewModel::inspectVfsEntry
+            onInspectEntry = viewModel::inspectVfsEntry,
+            onLoadMap = viewModel::loadMapFromVfs
         )
         AppTab.PACKAGE -> PackageInspectorScreen(
             state = state,

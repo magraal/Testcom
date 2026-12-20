@@ -22,6 +22,8 @@ import com.example.engine.Ue1PackageReport
 import com.example.engine.Ue1TextureDecoder
 import com.example.engine.Ue1Vfs
 import com.example.engine.VfsEntry
+import com.example.engine.XcmBspParser
+import com.example.engine.XcmFormat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -77,6 +79,7 @@ private val DEFAULT_REPO_FILES = listOf(
     RepoFileItem("app/src/main/cpp/engine/vfs/ue1_vfs.cpp", "Thread-safe case-insensitive UE1 VFS", "C++"),
     RepoFileItem("app/src/main/cpp/engine/ue1/ue1_package.cpp", "UE1 header 0x9E2A83C1 v69 & tables parser", "C++"),
     RepoFileItem("app/src/main/cpp/engine/ue1/ue1_bsp.cpp", "UModel BSP extractor & UE1→GLES3 coords", "C++"),
+    RepoFileItem("app/src/main/cpp/engine/ue1/xcm_bsp_parser.cpp", ".xcm BSP parser (UModel, Polys & XCM1)", "C++"),
     RepoFileItem("app/src/main/cpp/engine/ue1/ue1_texture.cpp", "UPalette & TEXF_P8 → RGBA8 decoder", "C++"),
     RepoFileItem("app/src/main/cpp/engine/renderer/gles3_renderer.cpp", "Textured GLES3 BSP renderer & camera", "C++"),
     RepoFileItem("app/src/main/cpp/engine/jni_bridge.cpp", "JNI entry point binding Kotlin ↔ C++20", "JNI"),
@@ -349,7 +352,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     headerVerifications = emptyList(),
-                    verificationSummary = "No .u, .unr, .utx, .uax, or .umx files found in selected folder."
+                    verificationSummary = "No .u, .xcm, .unr, .utx, .uax, or .umx files found in selected folder."
                 )
             }
             return
@@ -436,11 +439,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun loadMapFromVfs(entry: VfsEntry) {
+        val context = getApplication<Application>()
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoadingBsp = true,
+                    bspLoadError = null,
+                    bspLoadStatus = "Loading ${entry.fileName} via VFS…"
+                )
+            }
+
+            val outcome = withContext(Dispatchers.IO) {
+                val (parsed, mapBytes) = XcmBspParser.loadFromVfs(context, vfs, entry.virtualPath)
+                if (!parsed.ok || parsed.scene == null || mapBytes == null) {
+                    return@withContext Result.failure<Triple<ByteArray, XcmBspParser.XcmParseResult, List<Ue1DecodedTexture>>>(
+                        IllegalStateException(parsed.error.ifEmpty { "Failed to parse ${entry.fileName}." })
+                    )
+                }
+                val textures = XcmBspParser.collectTexturesFromVfs(context, vfs, mapBytes, parsed)
+                if (NativeBridge.isLoaded) {
+                    runCatching {
+                        NativeBridge.nativeLoadXcmFromBytes(mapBytes, entry.virtualPath)
+                    }
+                }
+                Result.success(Triple(mapBytes, parsed, textures))
+            }
+
+            outcome.onSuccess { (mapBytes, parsed, textures) ->
+                val scene = parsed.scene!!
+                lastInspectedBytes = mapBytes
+                val texKeys = textures.map { it.key }.toSet()
+                val matched = scene.batches.count { it.textureKey in texKeys }
+                _uiState.update {
+                    it.copy(
+                        isLoadingBsp = false,
+                        packageReport = parsed.packageReport ?: it.packageReport,
+                        activeBspScene = scene,
+                        activeBspTextures = textures,
+                        bspLoadStatus = "${scene.formatLabel} · ${scene.polygonCount} polys · ${scene.triangleCount} tris · $matched/${scene.batches.size} textured",
+                        bspLoadError = null,
+                        activeTab = AppTab.VIEWPORT
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoadingBsp = false,
+                        bspLoadStatus = "",
+                        bspLoadError = err.message ?: "Failed to load ${entry.fileName}."
+                    )
+                }
+            }
+        }
+    }
+
     fun loadCurrentPackageBspIntoViewport() {
         val context = getApplication<Application>()
         val report = _uiState.value.packageReport ?: return
         val mapBytes = lastInspectedBytes ?: run {
-            _uiState.update { it.copy(bspLoadError = "Package bytes not cached. Re-open the .unr file.") }
+            _uiState.update { it.copy(bspLoadError = "Package bytes not cached. Re-open the .xcm/.unr file.") }
             return
         }
 
@@ -449,45 +507,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     isLoadingBsp = true,
                     bspLoadError = null,
-                    bspLoadStatus = "Extracting UModel BSP geometry…"
+                    bspLoadStatus = "Parsing ${report.fileLabel.ifBlank { "map" }} BSP geometry…"
                 )
             }
 
             val outcome = withContext(Dispatchers.IO) {
-                val parsedBsp = Ue1BspParser.extractBspScene(mapBytes, report)
-                val scene = parsedBsp.scene ?: return@withContext Result.failure<Pair<BspScene, List<Ue1DecodedTexture>>>(
-                    IllegalStateException(parsedBsp.error.ifEmpty { "Failed to extract BSP geometry." })
-                )
-
-                val allTextures = ArrayList<Ue1DecodedTexture>()
-                // Embedded MyLevel / local P8 textures (stored under "local.<name>")
-                allTextures += Ue1TextureDecoder.decodeAllP8Textures(mapBytes, report, "local")
-
-                // Resolve external .utx packages via mounted VFS (SAF or local)
-                for (pkgName in scene.referencedPackages) {
-                    val utxEntry = vfs.resolve("Textures/$pkgName.utx")
-                        ?: vfs.resolve("$pkgName.utx")
-                        ?: continue
-                    runCatching {
-                        val utxBytes = vfs.readEntryBytes(context, utxEntry)
-                        val utxReport = Ue1PackageParser.parseBytes(utxBytes, utxEntry.virtualPath)
-                        if (utxReport.valid) {
-                            allTextures += Ue1TextureDecoder.decodeAllP8Textures(
-                                rawBytes = utxBytes,
-                                pkg = utxReport,
-                                packagePrefix = pkgName
-                            )
-                        }
-                    }
+                val parsed = XcmBspParser.parseBytes(mapBytes, report.fileLabel)
+                if (!parsed.ok || parsed.scene == null) {
+                    return@withContext Result.failure<Pair<BspScene, List<Ue1DecodedTexture>>>(
+                        IllegalStateException(parsed.error.ifEmpty { "Failed to extract BSP geometry." })
+                    )
                 }
+
+                val allTextures = XcmBspParser.collectTexturesFromVfs(context, vfs, mapBytes, parsed)
 
                 if (NativeBridge.isLoaded) {
                     runCatching {
-                        NativeBridge.nativeLoadBspFromBytes(mapBytes, report.fileLabel)
+                        NativeBridge.nativeLoadXcmFromBytes(mapBytes, report.fileLabel)
                     }
                 }
 
-                Result.success(scene to allTextures)
+                Result.success(parsed.scene to allTextures)
             }
 
             outcome.onSuccess { (scene, textures) ->
@@ -498,7 +538,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         isLoadingBsp = false,
                         activeBspScene = scene,
                         activeBspTextures = textures,
-                        bspLoadStatus = "Loaded ${scene.triangleCount} tris · $matched/${scene.batches.size} materials textured (${textures.size} P8)",
+                        bspLoadStatus = "${scene.formatLabel} · ${scene.polygonCount} polys · ${scene.triangleCount} tris · $matched/${scene.batches.size} textured",
                         bspLoadError = null,
                         activeTab = AppTab.VIEWPORT
                     )

@@ -3,6 +3,7 @@
 #include "engine/ue1/ue1_bsp.hpp"
 #include "engine/ue1/ue1_package.hpp"
 #include "engine/ue1/ue1_texture.hpp"
+#include "engine/ue1/xcm_bsp_parser.hpp"
 #include "engine/vfs/ue1_vfs.hpp"
 
 #include <jni.h>
@@ -52,24 +53,19 @@ std::string json_escape(const std::string& input) {
 
 std::vector<enforcer::Ue1DecodedTexture> collect_bsp_textures(
     const std::vector<std::uint8_t>& map_bytes,
-    const enforcer::Ue1Package& map_pkg,
-    const enforcer::BspScene& scene
+    const enforcer::Ue1Package* map_pkg,
+    const std::vector<std::string>& ext_packages
 ) {
-    std::vector<enforcer::Ue1DecodedTexture> all_textures =
-        enforcer::decode_all_p8_textures(map_bytes, map_pkg, "local");
-
-    std::unordered_set<std::string> ext_packages;
-    for (const auto& batch : scene.batches) {
-        const std::size_t dot = batch.texture_key.find('.');
-        if (dot == std::string::npos) continue;
-        const std::string prefix = batch.texture_key.substr(0, dot);
-        if (prefix != "local" && !prefix.empty()) {
-            ext_packages.insert(prefix);
-        }
+    std::vector<enforcer::Ue1DecodedTexture> all_textures;
+    if (map_pkg != nullptr) {
+        all_textures = enforcer::decode_all_p8_textures(map_bytes, *map_pkg, "local");
     }
 
     for (const auto& pkg_name : ext_packages) {
-        const auto resolved = g_vfs.resolve("Textures/" + pkg_name + ".utx");
+        auto resolved = g_vfs.resolve("Textures/" + pkg_name + ".utx");
+        if (!resolved.has_value()) {
+            resolved = g_vfs.resolve_package(pkg_name);
+        }
         if (!resolved.has_value()) continue;
 
         std::vector<std::uint8_t> utx_bytes;
@@ -87,32 +83,43 @@ std::vector<enforcer::Ue1DecodedTexture> collect_bsp_textures(
     return all_textures;
 }
 
-std::string load_bsp_common(const std::vector<std::uint8_t>& bytes, const std::string& label) {
-    enforcer::Ue1Package pkg;
-    if (!pkg.parse(bytes, label)) {
-        return "{\"ok\":false,\"error\":\"" + json_escape(pkg.error()) + "\"}";
+std::string upload_xcm_result(const std::vector<std::uint8_t>& bytes, enforcer::XcmParseResult& parsed) {
+    if (!parsed.ok) {
+        return "{\"ok\":false,\"format\":\"" +
+               json_escape(enforcer::XcmBspParser::format_name(parsed.format)) +
+               "\",\"error\":\"" + json_escape(parsed.error) + "\"}";
     }
 
-    enforcer::BspScene scene;
-    std::string error;
-    if (!enforcer::extract_bsp_scene(bytes, pkg, scene, error)) {
-        return "{\"ok\":false,\"error\":\"" + json_escape(error) + "\"}";
-    }
+    const enforcer::Ue1Package* pkg_ptr =
+        (parsed.format == enforcer::XcmFormat::Ue1PackageBsp ||
+         parsed.format == enforcer::XcmFormat::Ue1PolysBrush)
+            ? &parsed.package
+            : nullptr;
+    auto textures = collect_bsp_textures(bytes, pkg_ptr, parsed.referenced_packages);
 
-    auto textures = collect_bsp_textures(bytes, pkg, scene);
-    const std::size_t tri_count = scene.triangle_count;
-    const std::size_t batch_count = scene.batches.size();
+    const std::size_t tri_count = parsed.scene.triangle_count;
+    const std::size_t poly_count = parsed.scene.polygon_count;
+    const std::size_t vert_count = parsed.scene.vertex_count;
+    const std::size_t batch_count = parsed.scene.batches.size();
     const std::size_t tex_count = textures.size();
-    g_renderer.set_bsp_scene(std::move(scene), std::move(textures));
+    const std::string fmt_label = enforcer::XcmBspParser::format_name(parsed.format);
+    g_renderer.set_bsp_scene(std::move(parsed.scene), std::move(textures));
 
-    char buf[256];
+    char buf[384];
     std::snprintf(
         buf,
         sizeof(buf),
-        "{\"ok\":true,\"triangles\":%zu,\"batches\":%zu,\"textures\":%zu}",
-        tri_count, batch_count, tex_count
+        "{\"ok\":true,\"format\":\"%s\",\"polygons\":%zu,\"vertices\":%zu,"
+        "\"triangles\":%zu,\"batches\":%zu,\"textures\":%zu}",
+        json_escape(fmt_label).c_str(),
+        poly_count, vert_count, tri_count, batch_count, tex_count
     );
     return buf;
+}
+
+std::string load_bsp_common(const std::vector<std::uint8_t>& bytes, const std::string& label) {
+    auto parsed = enforcer::XcmBspParser::parse_bytes(bytes, label);
+    return upload_xcm_result(bytes, parsed);
 }
 
 } // namespace
@@ -207,11 +214,8 @@ Java_com_example_engine_NativeBridge_nativeLoadBspFromVfs(
 ) {
     const std::string path = jstring_to_std(env, virtual_path);
     std::vector<std::uint8_t> bytes;
-    std::string error;
-    if (!g_vfs.read_all_bytes(path, bytes, error)) {
-        return std_to_jstring(env, "{\"ok\":false,\"error\":\"" + json_escape(error) + "\"}");
-    }
-    return std_to_jstring(env, load_bsp_common(bytes, path));
+    auto parsed = enforcer::XcmBspParser::load_from_vfs(g_vfs, path, bytes);
+    return std_to_jstring(env, upload_xcm_result(bytes, parsed));
 }
 
 JNIEXPORT jstring JNICALL
@@ -227,6 +231,46 @@ Java_com_example_engine_NativeBridge_nativeLoadBspFromBytes(
         env->GetByteArrayRegion(bytes, 0, length, reinterpret_cast<jbyte*>(buffer.data()));
     }
     return std_to_jstring(env, load_bsp_common(buffer, jstring_to_std(env, file_label)));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_example_engine_NativeBridge_nativeLoadXcmFromVfs(
+    JNIEnv* env, jobject, jstring map_query
+) {
+    const std::string query = jstring_to_std(env, map_query);
+    std::vector<std::uint8_t> bytes;
+    auto parsed = enforcer::XcmBspParser::load_from_vfs(g_vfs, query, bytes);
+    return std_to_jstring(env, upload_xcm_result(bytes, parsed));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_example_engine_NativeBridge_nativeLoadXcmFromBytes(
+    JNIEnv* env, jobject, jbyteArray bytes, jstring file_label
+) {
+    if (!bytes) {
+        return std_to_jstring(env, "{\"ok\":false,\"error\":\"Null byte buffer\"}");
+    }
+    const jsize length = env->GetArrayLength(bytes);
+    std::vector<std::uint8_t> buffer(static_cast<std::size_t>(length));
+    if (length > 0) {
+        env->GetByteArrayRegion(bytes, 0, length, reinterpret_cast<jbyte*>(buffer.data()));
+    }
+    return std_to_jstring(env, load_bsp_common(buffer, jstring_to_std(env, file_label)));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_example_engine_NativeBridge_nativeListMapsJson(JNIEnv* env, jobject) {
+    const auto maps = g_vfs.list_maps();
+    std::string json = "[";
+    for (std::size_t i = 0; i < maps.size(); ++i) {
+        if (i > 0) json.push_back(',');
+        json += "{\"virtualPath\":\"" + json_escape(maps[i].virtual_path) +
+                "\",\"fileName\":\"" + json_escape(maps[i].file_name) +
+                "\",\"extension\":\"" + json_escape(maps[i].extension) +
+                "\",\"sizeBytes\":" + std::to_string(maps[i].size_bytes) + "}";
+    }
+    json.push_back(']');
+    return std_to_jstring(env, json);
 }
 
 JNIEXPORT void JNICALL

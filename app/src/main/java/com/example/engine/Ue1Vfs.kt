@@ -84,6 +84,33 @@ class Ue1Vfs {
         return entriesByVirtualPath[mapped]
     }
 
+    /**
+     * Resolves a map reference (.xcm or .unr) case-insensitively across Maps/, root, and bare names.
+     * Handles Windows paths like "MAPS\\LEVEL01.XCM" or bare stems like "Level01".
+     */
+    fun resolveMap(mapQuery: String): VfsEntry? {
+        if (mapQuery.isBlank()) return null
+        resolve(mapQuery)?.let { return it }
+        val normalized = normalizePath(mapQuery)
+        val stem = normalized.substringAfterLast('/').substringBeforeLast('.')
+        if (stem.isEmpty()) return null
+        val candidates = listOf(
+            "maps/$stem.xcm",
+            "$stem.xcm",
+            "maps/$stem.unr",
+            "$stem.unr"
+        )
+        for (candidate in candidates) {
+            resolve(candidate)?.let { return it }
+        }
+        return null
+    }
+
+    fun listMaps(): List<VfsEntry> =
+        entriesByVirtualPath.values
+            .filter { it.isMapFile }
+            .sortedWith(compareBy<VfsEntry> { if (it.extension == ".xcm") 0 else 1 }.thenBy { it.virtualPath })
+
     fun indexDocumentTree(
         context: Context,
         treeUri: Uri,

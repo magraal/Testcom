@@ -21,10 +21,13 @@ import androidx.compose.material.icons.filled.Grid4x4
 import androidx.compose.material.icons.filled.GridOff
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Texture
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
@@ -33,7 +36,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,6 +59,7 @@ import com.example.engine.EngineTelemetry
 import com.example.engine.Gles3ViewportRenderer
 import com.example.engine.RenderMode
 import com.example.engine.Ue1DecodedTexture
+import com.example.engine.VfsEntry
 import com.example.ui.components.StatusBadge
 import com.example.ui.components.VirtualJoystick
 import java.util.Locale
@@ -65,15 +72,18 @@ fun ViewportScreen(
     bspScene: BspScene?,
     bspTextures: List<Ue1DecodedTexture>,
     renderMode: RenderMode,
+    availableMaps: List<VfsEntry>,
     onTelemetryUpdate: (EngineTelemetry) -> Unit,
     onToggleGrid: () -> Unit,
     onTogglePaused: () -> Unit,
     onCycleRenderMode: () -> Unit,
+    onSelectMap: (VfsEntry) -> Unit,
     onClearBsp: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    var showMapMenu by remember { mutableStateOf(false) }
 
     val renderer = remember {
         Gles3ViewportRenderer(onTelemetryUpdate = onTelemetryUpdate)
@@ -167,7 +177,7 @@ fun ViewportScreen(
                     Spacer(modifier = Modifier.height(2.dp))
                     if (bspScene != null) {
                         Text(
-                            text = "${bspScene.triangleCount} TRIS · ${telemetry.uploadedTextures} P8 TEX · ${renderMode.label.uppercase(Locale.US)}",
+                            text = "${bspScene.formatLabel} · ${bspScene.polygonCount} POLYS · ${bspScene.vertexCount} VERTS · ${bspScene.triangleCount} TRIS",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                             maxLines = 1,
@@ -278,6 +288,40 @@ fun ViewportScreen(
                         },
                         contentDescription = stringResource(R.string.viewport_cycle_mode)
                     )
+                }
+                if (availableMaps.isNotEmpty()) {
+                    Box {
+                        FilledTonalIconButton(
+                            onClick = { showMapMenu = true },
+                            colors = btnColors,
+                            modifier = Modifier.testTag("viewport_map_picker_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Map,
+                                contentDescription = stringResource(R.string.viewport_pick_map)
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showMapMenu,
+                            onDismissRequest = { showMapMenu = false }
+                        ) {
+                            availableMaps.forEach { entry ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = entry.fileName,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    onClick = {
+                                        showMapMenu = false
+                                        onSelectMap(entry)
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
                 if (bspScene != null) {
                     FilledTonalIconButton(

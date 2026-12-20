@@ -223,10 +223,9 @@ fun PackageInspectorScreen(
                     PackageStatusBanner(report)
                 }
 
-                val hasBspModel = report.valid && (
-                    report.exports.any { it.classLabel == "Model" } ||
-                        report.fileLabel.endsWith(".unr", ignoreCase = true)
-                    )
+                val hasBspModel = report.fileLabel.endsWith(".xcm", ignoreCase = true) ||
+                    report.fileLabel.endsWith(".unr", ignoreCase = true) ||
+                    (report.valid && report.exports.any { it.classLabel == "Model" || it.classLabel == "Polys" })
                 if (hasBspModel) {
                     item {
                         Card(
